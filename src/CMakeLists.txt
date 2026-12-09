@@ -23,8 +23,8 @@ set(NONLIN_SOURCES ${NONLIN_SOURCES} PARENT_SCOPE)
 
 # Dependecies
 include(FetchContent)
-find_package(linalg 3.0.0 QUIET)
-find_package(autodiff 1.0.0 QUIET)
+find_package(linalg 4.0 QUIET)
+find_package(autodiff 1.1 QUIET)
 find_package(OpenMP REQUIRED COMPONENTS Fortran)
 
 if (NOT linalg_FOUND)
