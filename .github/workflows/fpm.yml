@@ -69,18 +69,18 @@ jobs:
         uses: msys2/setup-msys2@v2
         id: msys2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc-fortran
-            mingw-w64-x86_64-openblas
-            mingw-w64-x86_64-arpack
+            mingw-w64-ucrt-x86_64-gcc-fortran
+            mingw-w64-ucrt-x86_64-openblas
+            mingw-w64-ucrt-x86_64-arpack
 
-      - name: Add MinGW64 toolchain to PATH (Windows)
+      - name: Add UCRT64 toolchain to PATH (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Add-Content $env:GITHUB_PATH "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin"
+          Add-Content $env:GITHUB_PATH "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin"
 
       - name: Provide BLAS/LAPACK linker aliases (Windows)
         if: runner.os == 'Windows'
@@ -88,7 +88,7 @@ jobs:
         env:
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: |
-          LIB_DIR="$MSYS2_LOCATION/mingw64/lib"
+          LIB_DIR="$MSYS2_LOCATION/ucrt64/lib"
           OPENBLAS_LIB=""
           for CANDIDATE in "$LIB_DIR/libopenblas.dll.a" "$LIB_DIR/libopenblas.a"; do
             if [[ -f "$CANDIDATE" ]]; then
@@ -117,7 +117,7 @@ jobs:
           CC: ${{ runner.os == 'Windows' && 'gcc' || steps.setup-fortran.outputs.cc }}
         run: |
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            export PATH="$MSYS2_LOCATION/mingw64/bin:$PATH"
+            export PATH="$MSYS2_LOCATION/ucrt64/bin:$PATH"
           fi
           "$FC" --version
 
@@ -144,7 +144,7 @@ jobs:
           SHARED: ${{ matrix.shared }}
         run: |
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            export PATH="$MSYS2_LOCATION/mingw64/bin:$PATH"
+            export PATH="$MSYS2_LOCATION/ucrt64/bin:$PATH"
           fi
           FLAGS=""
           if [[ "$SHARED" == "true" ]]; then
@@ -171,7 +171,7 @@ jobs:
           SHARED: ${{ matrix.shared }}
         run: |
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            export PATH="$MSYS2_LOCATION/mingw64/bin:$PATH"
+            export PATH="$MSYS2_LOCATION/ucrt64/bin:$PATH"
           fi
           FLAGS=""
           if [[ "$SHARED" == "true" ]]; then

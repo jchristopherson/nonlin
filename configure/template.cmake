@@ -2,8 +2,8 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(OpenMP COMPONENTS Fortran)
-find_dependency(linalg QUIET)
-find_dependency(autodiff QUIET)
+find_dependency(linalg 4.0 QUIET)
+find_dependency(autodiff 1.1 QUIET)
 
 
 if(NOT TARGET "@PROJECT_NAME@::@PROJECT_NAME@")

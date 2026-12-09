@@ -8,7 +8,6 @@ module nonlin_sparse_solve
     use nonlin_multi_eqn_mult_var
     use nonlin_solve
     use linalg
-    use sparskit, only : ilut, pgmres
     implicit none
     private
     public :: sparse_newton_solver
@@ -18,31 +17,28 @@ module nonlin_sparse_solve
         !! each iteration the correction is obtained from the linearized system
         !! $$ J(x_k) \Delta x_k = -F(x_k), \qquad x_{k+1} = x_k + \Delta x_k $$
         !! where \(J(x_k)\) is the Jacobian matrix of \(F\). The linear solve
-        !! uses ILUT-preconditioned GMRES as implemented in SPARSKIT, and the
+        !! uses the modern linalg ILUT-preconditioned GMRES solver, and the
         !! optional line search uses the actual slope \(F^T J \Delta x\) for the
-        !! inexact correction. All workspaces are owned by this type.
+        !! inexact correction. Nonlinear iteration workspaces are retained by
+        !! this type; GMRES manages its Krylov workspace per solve.
         type(csr_matrix), private :: jac
             !! The Jacobian matrix
         real(real64), private, allocatable, dimension(:) :: xold
             !! A workspace array used to store the previous solution values
-        integer, private, allocatable, dimension(:) :: ilupvt
-            !! The ILUT diagonal pointer array (JU)
-        real(real64), private, allocatable, dimension(:) :: alu
-            !! The ILUT factor values
-        integer, private, allocatable, dimension(:) :: jlu
-            !! The ILUT factor column indices
-        real(real64), private, allocatable, dimension(:) :: w
-            !! ILUT workspace of length N+1
-        integer, private, allocatable, dimension(:) :: jw
-            !! ILUT integer workspace of length 2N
         real(real64), private, allocatable, dimension(:) :: dir
-            !! The solution direction vector workspace
+            !! The solution direction returned by GMRES
         real(real64), private, allocatable, dimension(:) :: jdir
             !! The product of the Jacobian and the solution direction
         real(real64), private, allocatable, dimension(:) :: rhs
-            !! The right-hand side workspace for the GMRES solve
-        real(real64), private, allocatable, dimension(:,:) :: vv
-            !! The GMRES Krylov basis workspace of size N x (IM+1)
+            !! The right-hand side workspace for GMRES
+        type(csr_operator), private :: jac_operator
+            !! The current Jacobian as a GMRES operator
+        type(msr_matrix), private :: ilu_factors
+            !! The current ILUT preconditioner factors
+        integer, private, allocatable, dimension(:) :: ilu_upper_rows
+            !! Upper-factor row pointers for the ILUT preconditioner
+        type(ilu_preconditioner), private :: ilu_operator
+            !! The current ILUT preconditioner as a GMRES operator
     contains
         procedure, public :: solve => sns_solve
         procedure, private :: allocate_workspace => sns_alloc_workspaces
@@ -86,7 +82,7 @@ contains
 
         ! Local Variables
         logical :: xcnvrg, fcnvrg, check, cg
-        integer :: i, k, nvar, neqn, neval, iter, njac, maxeval, flag, lflag, lsmax, lfil, im
+        integer :: i, k, nvar, neqn, neval, iter, njac, maxeval, flag, lflag, lsmax
         real(real64) :: ftol, xtol, rtol, f, fold, test, rnorm, xnorm, fnorm, nan, slope
         class(line_search), allocatable :: ls
         type(iteration_behavior) :: lib
@@ -177,31 +173,29 @@ contains
                     exit
                 end if
 
-                ! Size the workspaces from the Jacobian's row fill
-                lfil = 1
-                do i = 1, nvar
-                    lfil = max(lfil, this%jac%row_indices(i+1) - this%jac%row_indices(i))
-                end do
-                call this%allocate_workspace(nvar, lfil)
+                call this%allocate_workspace(nvar)
 
-                ! Solve the linear system
+                ! Prepare the current Jacobian and its ILUT preconditioner
                 this%xold = x
                 fold = f
-
-                call ilut(nvar, this%jac%values, this%jac%column_indices, &
-                    this%jac%row_indices, lfil, epsilon(rnorm), this%alu, this%jlu, &
-                    this%ilupvt, size(this%alu), this%w, this%jw, lflag)
+                if (validate_csr_storage(this%jac) /= 0) then
+                    flag = 1
+                    exit
+                end if
+                this%jac_operator = csr_operator(this%jac)
+                call lu_factor(this%jac, this%ilu_factors, this%ilu_upper_rows, &
+                    droptol = epsilon(rnorm), flag = lflag)
                 if (lflag /= 0) then
                     flag = 1
                     exit
                 end if
-                im = size(this%vv, 2) - 1
-                this%dir = 0.0d0
+                this%ilu_operator = ilu_preconditioner(this%ilu_factors, &
+                    this%ilu_upper_rows)
                 this%rhs = -fvec
-                call pgmres(nvar, im, this%rhs, this%dir, this%vv, rtol, 200, 0, &
-                    this%jac%values, this%jac%column_indices, this%jac%row_indices, &
-                    this%alu, this%jlu, this%ilupvt, lflag)
-                if (lflag /= 0 .and. lflag /= -1) then
+                call gmres_solve(this%jac_operator, this%rhs, this%dir, &
+                    preconditioner = this%ilu_operator, tol = rtol, &
+                    im = min(nvar, 50), maxits = 200, flag = lflag)
+                if (lflag /= 0) then
                     flag = 1
                     exit
                 end if
@@ -300,57 +294,24 @@ contains
     end subroutine
 
 ! ------------------------------------------------------------------------------
-    subroutine sns_alloc_workspaces(this, n, lfil)
-        !! Allocates internal workspaces. The ILUT factor arrays are sized
-        !! for at most LFIL fill entries in each of the L and U rows, and
-        !! they are only grown, never shrunk, so they can be reused.
+    subroutine sns_alloc_workspaces(this, n)
+        !! Allocates or resizes the solver-owned vector workspaces.
         class(sparse_newton_solver), intent(inout) :: this
             !! The [[sparse_newton_solver]] object.
         integer, intent(in) :: n
             !! The number of equations.
-        integer, intent(in) :: lfil
-            !! The maximum number of fill entries per ILUT row.
 
         ! Local Variables
-        integer :: im, iwk
-
-        im = min(n, 50)
-        iwk = n * (2 * lfil + 1) + 1
-
         call resize_real(this%xold, n)
-        call resize_real(this%dir, n)
         call resize_real(this%jdir, n)
         call resize_real(this%rhs, n)
-        call resize_real(this%w, n + 1)
-        call resize_int(this%ilupvt, n)
-        call resize_int(this%jw, 2 * n)
-
-        if (.not.allocated(this%vv)) then
-            allocate(this%vv(n, im + 1))
-        else if (size(this%vv, 1) /= n .or. size(this%vv, 2) /= im + 1) then
-            deallocate(this%vv)
-            allocate(this%vv(n, im + 1))
-        end if
-
-        if (.not.allocated(this%alu)) then
-            allocate(this%alu(iwk))
-        else if (size(this%alu) < iwk) then
-            deallocate(this%alu)
-            allocate(this%alu(iwk))
-        end if
-
-        if (.not.allocated(this%jlu)) then
-            allocate(this%jlu(iwk))
-        else if (size(this%jlu) < iwk) then
-            deallocate(this%jlu)
-            allocate(this%jlu(iwk))
-        end if
+        call resize_int(this%ilu_upper_rows, n)
     end subroutine
 
 ! ------------------------------------------------------------------------------
     pure logical function sns_is_valid_csr(a, n) result(valid)
         !! Checks that a square CSR matrix has consistent 1-based index arrays
-        !! before they are passed to SPARSKIT.
+        !! before they are passed to the sparse linear-algebra routines.
         type(csr_matrix), intent(in) :: a
             !! The matrix to check.
         integer, intent(in) :: n
