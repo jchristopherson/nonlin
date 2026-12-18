@@ -36,3 +36,9 @@ message(STATUS "Build nonlin examples: ${BUILD_NONLIN_EXAMPLES}")
 if (BUILD_NONLIN_EXAMPLES)
   add_subdirectory(examples)
 endif()
+
+# Benchmarks
+option(BUILD_NONLIN_BENCHMARKS "Build nonlin benchmarks" OFF)
+if (BUILD_NONLIN_BENCHMARKS)
+  add_subdirectory(benchmarks)
+endif()

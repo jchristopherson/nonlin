@@ -10,6 +10,7 @@ A Fortran library for nonlinear equations, nonlinear least squares, local optimi
 ## Documentation
 
 See the [NONLIN API documentation](https://jchristopherson.github.io/nonlin/).
+Benchmark instructions and results are in [benchmarks](benchmarks/README.md).
 
 ## Capabilities Matrix
 
