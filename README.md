@@ -52,7 +52,7 @@ These are local methods: starting points, smoothness, scaling, and tolerances af
 | `brent_solver` | Bracket-preserving combination of bisection, secant steps, and inverse quadratic interpolation; no derivative required. | First choice for a continuous scalar function with a known sign-changing bracket. |
 | `newton_1var_solver` | Safeguarded scalar Newton iteration within a root bracket; uses an analytic derivative or finite differences. | Use for smooth scalar equations when derivative information is reliable; prefer Brent when derivatives are unreliable or expensive. |
 | `newton_solver` | Solves the linearized square system using a freshly evaluated Jacobian each iteration; optional backtracking line search, enabled by default. | First choice for smooth square systems, especially with AD or an analytic Jacobian and a reasonable starting point. |
-| `sparse_newton_solver` | Evaluates a user-supplied CSR Jacobian and solves each Newton system with ILUT-preconditioned GMRES; optional backtracking line search, enabled by default. | Use for square systems with a sparse Jacobian that can be assembled by the application. Convergence depends on scaling and the effectiveness of ILUT. |
+| `sparse_newton_solver` | Evaluates a user-supplied CSR Jacobian and solves each Newton system with a configurable linear solver (ILUT-preconditioned GMRES by default); optional backtracking line search, enabled by default. | Use for square systems with a sparse Jacobian that can be assembled by the application. Convergence depends on scaling and the selected linear solver. |
 | `quasi_newton_solver` | Broyden rank-one Jacobian updates with periodic/restarted Jacobian evaluations and optional backtracking, enabled by default. | Use when repeated Jacobian evaluations are costly. Tune `set_jacobian_interval`; prefer Newton when the approximation becomes unreliable. |
 | `continuation_solver` | Selectable fixed-parameter or pseudo-arclength continuation with a damped Newton corrector. The default homotopy is $H(x,\lambda)=(1-\lambda)(x-x_0)+\lambda F(x)$; its derivatives use `vecfcn_helper`. | Use fixed-parameter mode for well-behaved paths. Enable pseudo-arclength with `set_use_pseudo_arclength(.true.)` to follow regular folds where lambda reverses direction. It does not guarantee passage through singular branch points or selection of a desired branch. |
 | `least_squares_solver` | Levenberg-Marquardt method with damping and variable scaling. | First choice for unconstrained data fitting or overdetermined systems; also useful when a square system needs a least-squares approach. |
@@ -182,7 +182,7 @@ The simple wrappers cover scalar root-finding (`solve_brent`, `solve_newton_1var
 
 ## Sparse Newton Solver
 
-`sparse_newton_solver` solves nonempty square systems `F(x) = 0` using an assembled CSR Jacobian. Import it from `nonlin_sparse_solve`; it is not re-exported by `nonlin`. Register the residual and a `sparsejacobianfcn` callback on a `vecfcn_helper`. Calling `set_sparse_jacobian` with an associated procedure pointer enables sparse mode. Dense AD and finite-difference Jacobians are not converted to CSR for this solver.
+`sparse_newton_solver` solves nonempty square systems `F(x) = 0` using an assembled CSR Jacobian. Import it from `nonlin_sparse_solve` or `nonlin`. Register the residual and a `sparsejacobianfcn` callback on a `vecfcn_helper`. Calling `set_sparse_jacobian` with an associated procedure pointer enables sparse mode. Dense AD and finite-difference Jacobians are not converted to CSR for this solver.
 
 The callback must return a valid `linalg` `csr_matrix`: one-based row pointers and column indices, no duplicate columns within a row, and finite values. For example:
 
@@ -233,7 +233,25 @@ contains
 end program
 ```
 
-The solver rebuilds an ILUT preconditioner at each iteration and uses GMRES for the linear correction; it is not matrix-free. Its current linear tolerance and iteration budget are fixed internally. The line search uses `F**T*(J*p)`, appropriate for the inexact GMRES step. Use `set_use_line_search`, `set_fcn_tolerance`, `set_var_tolerance`, and `set_max_fcn_evals` to configure the nonlinear solve.
+By default, the solver rebuilds an ILUT preconditioner at each iteration and uses GMRES for the linear correction; it is not matrix-free. The default GMRES iteration budget is fixed internally. The line search uses `F**T*(J*p)`, appropriate for an inexact step. Use `set_use_line_search`, `set_fcn_tolerance`, `set_var_tolerance`, and `set_max_fcn_evals` to configure the nonlinear solve.
+
+To supply a different linear solver, extend `sparse_linear_solver`, implement its deferred `solve` binding, and pass an instance to `solver%set_linear_solver(custom)`. The binding has the following interface, with `this` declared as the extending type:
+
+```fortran
+subroutine solve(this, a, b, x, tol, flag)
+    class(my_sparse_solver), intent(inout) :: this
+    type(csr_matrix), intent(in) :: a
+    real(real64), intent(in), dimension(:) :: b
+    real(real64), intent(out), dimension(:) :: x
+    real(real64), intent(in) :: tol
+    integer, intent(out) :: flag
+    ! Compute x and set flag.
+end subroutine
+```
+
+`a` is the current valid square CSR Jacobian, and `b` is the right-hand side. On success, return `flag = 0` and a finite solution satisfying `norm2(matmul(a, x) - b) <= tol * norm2(b)` (where `matmul` denotes the CSR matrix-vector product); return a nonzero flag on failure. The matrix, its sparsity pattern, and its dimension can change between calls, so cached factors must be refreshed when needed. The solver can retain its own workspace in `this`. Sparse Newton passes `tol = sqrt(epsilon(1.0d0))` and independently checks the true residual before accepting a step.
+
+`set_linear_solver` stores a copy; later changes to the original object do not change that copy, except through any pointer components that retain their normal Fortran association semantics. The stored instance persists across iterations and calls to `solve`. `get_linear_solver` returns a copy, including retained state, and `set_default_linear_solver` restores a fresh GMRES solver. A solver is created lazily if none has been set.
 
 Inspect both the residual and `iteration_behavior`: convergence on a small change in `x` does not necessarily mean a small residual. Factorization, linear-solve, nonfinite-value, and evaluation-budget failures return NaN residuals. Invalid setup, such as a missing callback or non-square system, terminates with an error. Finite residuals whose squared norm overflows are reported as a failure; scale the problem when necessary.
 

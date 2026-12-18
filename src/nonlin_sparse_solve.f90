@@ -1,4 +1,5 @@
 module nonlin_sparse_solve
+    !! Extensible sparse linear and nonlinear equation solvers.
     use iso_fortran_env, only : real64
     use ieee_arithmetic, only : ieee_is_nan, ieee_is_finite, ieee_value, ieee_quiet_nan
     use nonlin_error_handling
@@ -10,14 +11,92 @@ module nonlin_sparse_solve
     use linalg
     implicit none
     private
+    public :: sparse_linear_solver
+    public :: sparse_gmres_solver
+    public :: sparse_system_solver
+    public :: sparse_line_search_solver
     public :: sparse_newton_solver
 
-    type, extends(line_search_solver) :: sparse_newton_solver
+    type, abstract :: sparse_linear_solver
+        !! Provides a type encapsulating a sparse linear-equation solver meant
+        !! to be utilized by a [[sparse_system_solver]] type. Implementations
+        !! own their workspaces and must accept a new matrix or size on each
+        !! call. A successful solve must satisfy the supplied tolerance.
+    contains
+        procedure(sparse_linear_solve), deferred :: solve
+    end type
+
+    abstract interface
+        subroutine sparse_linear_solve(this, a, b, x, tol, flag)
+            !! Solves A*X=B. Return zero on success or a nonzero status on
+            !! failure; X is only required to be defined on success.
+            import :: sparse_linear_solver, csr_matrix, real64
+            class(sparse_linear_solver), intent(inout) :: this
+                !! The linear solver and its retained workspace.
+            type(csr_matrix), intent(in) :: a
+                !! The current square matrix in one-based CSR format.
+            real(real64), intent(in), dimension(:) :: b
+                !! The right-hand side, with one entry per row of A.
+            real(real64), intent(out), dimension(:) :: x
+                !! The solution, provided with the same size as B.
+            real(real64), intent(in) :: tol
+                !! Relative tolerance in (0,1). On success, the true residual
+                !! satisfies norm2(A*X-B) <= tol*norm2(B).
+            integer, intent(out) :: flag
+                !! Zero for success; nonzero for failure.
+        end subroutine
+    end interface
+
+    type, extends(sparse_linear_solver) :: sparse_gmres_solver
+        !! ILUT-preconditioned GMRES, the default sparse linear solver.
+        type(csr_operator), private :: jac_operator
+            !! Operator representing the current matrix.
+        type(msr_matrix), private :: ilu_factors
+            !! Current incomplete factorization.
+        integer, private, allocatable, dimension(:) :: ilu_upper_rows
+            !! Row pointers for the upper factor.
+        type(ilu_preconditioner), private :: ilu_operator
+            !! Operator representing the current preconditioner.
+        real(real64), private, allocatable, dimension(:) :: solution
+            !! GMRES solution workspace.
+    contains
+        procedure :: solve => sgs_solve
+    end type
+
+    type, extends(equation_solver), abstract :: sparse_system_solver
+        !! Defines a type for solving large, sparse systems of equations.
+        class(sparse_linear_solver), private, allocatable :: linear_solver
+            !! Owned copy of the configured linear solver.
+    contains
+        procedure, public :: set_linear_solver => sss_set_linear_solver
+        procedure, public :: get_linear_solver => sss_get_linear_solver
+        procedure, public :: set_default_linear_solver => &
+            sss_set_default_linear_solver
+        procedure, public :: is_linear_solver_defined => &
+            sss_is_linear_solver_defined
+        procedure, public :: solve_linear_system => sss_solve_linear_system
+    end type
+
+    type, extends(sparse_system_solver), abstract :: sparse_line_search_solver
+        !! Defines a type for solving large, sparse systems of equations
+        !! utilizing a line-search approach.
+        type(line_search_settings), private :: search_settings
+            !! Line-search configuration.
+    contains
+        procedure, public :: get_line_search => slss_get_line_search
+        procedure, public :: set_line_search => slss_set_line_search
+        procedure, public :: set_default_line_search => slss_set_default
+        procedure, public :: is_line_search_defined => slss_is_defined
+        procedure, public :: get_use_line_search => slss_get_use_search
+        procedure, public :: set_use_line_search => slss_set_use_search
+    end type
+
+    type, extends(sparse_line_search_solver) :: sparse_newton_solver
         !! Defines a Newton solver for sparse systems of nonlinear equations. At
         !! each iteration the correction is obtained from the linearized system
         !! $$ J(x_k) \Delta x_k = -F(x_k), \qquad x_{k+1} = x_k + \Delta x_k $$
         !! where \(J(x_k)\) is the Jacobian matrix of \(F\). The linear solve
-        !! uses the modern linalg ILUT-preconditioned GMRES solver, and the
+        !! uses ILUT-preconditioned GMRES by default, and the
         !! optional line search uses the actual slope \(F^T J \Delta x\) for the
         !! inexact correction. Nonlinear iteration workspaces are retained by
         !! this type; GMRES manages its Krylov workspace per solve.
@@ -26,25 +105,171 @@ module nonlin_sparse_solve
         real(real64), private, allocatable, dimension(:) :: xold
             !! A workspace array used to store the previous solution values
         real(real64), private, allocatable, dimension(:) :: dir
-            !! The solution direction returned by GMRES
+            !! The solution direction
         real(real64), private, allocatable, dimension(:) :: jdir
             !! The product of the Jacobian and the solution direction
         real(real64), private, allocatable, dimension(:) :: rhs
-            !! The right-hand side workspace for GMRES
-        type(csr_operator), private :: jac_operator
-            !! The current Jacobian as a GMRES operator
-        type(msr_matrix), private :: ilu_factors
-            !! The current ILUT preconditioner factors
-        integer, private, allocatable, dimension(:) :: ilu_upper_rows
-            !! Upper-factor row pointers for the ILUT preconditioner
-        type(ilu_preconditioner), private :: ilu_operator
-            !! The current ILUT preconditioner as a GMRES operator
+            !! The right-hand side workspace
     contains
         procedure, public :: solve => sns_solve
         procedure, private :: allocate_workspace => sns_alloc_workspaces
     end type
 
 contains
+! ******************************************************************************
+! SPARSE LINEAR SOLVERS
+! ------------------------------------------------------------------------------
+    subroutine sgs_solve(this, a, b, x, tol, flag)
+        !! Rebuilds the ILUT preconditioner and solves with restarted GMRES.
+        !! Returns a nonzero flag if factorization or iteration fails.
+        class(sparse_gmres_solver), intent(inout) :: this
+            !! The GMRES solver and retained factorization workspace.
+        type(csr_matrix), intent(in) :: a
+            !! The current valid, square CSR matrix.
+        real(real64), intent(in), dimension(:) :: b
+            !! The right-hand side.
+        real(real64), intent(out), dimension(:) :: x
+            !! The solution, defined on success.
+        real(real64), intent(in) :: tol
+            !! Required relative residual tolerance.
+        integer, intent(out) :: flag
+            !! Zero for success; nonzero for failure.
+
+        call resize_int(this%ilu_upper_rows, size(b))
+        this%jac_operator = csr_operator(a)
+        call lu_factor(a, this%ilu_factors, this%ilu_upper_rows, &
+            droptol = epsilon(1.0d0), flag = flag)
+        if (flag /= 0) return
+        this%ilu_operator = ilu_preconditioner( &
+            this%ilu_factors, this%ilu_upper_rows)
+        call gmres_solve(this%jac_operator, b, this%solution, &
+            preconditioner = this%ilu_operator, tol = tol, &
+            im = min(size(b), 50), maxits = 200, flag = flag)
+        if (flag == 0) x = this%solution
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine sss_set_linear_solver(this, solver)
+        !! Replaces the stored solver with a copy of the supplied solver.
+        !! Pointer components retain their normal Fortran association semantics.
+        class(sparse_system_solver), intent(inout) :: this
+            !! The sparse nonlinear solver.
+        class(sparse_linear_solver), intent(in) :: solver
+            !! The solver to copy; subsequent calls use the stored copy.
+        if (allocated(this%linear_solver)) deallocate(this%linear_solver)
+        allocate(this%linear_solver, source = solver)
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine sss_get_linear_solver(this, solver)
+        !! Returns a copy of the stored solver, if one is defined.
+        class(sparse_system_solver), intent(in) :: this
+            !! The sparse nonlinear solver.
+        class(sparse_linear_solver), allocatable, intent(out) :: solver
+            !! A copy of the solver, or unallocated if none is defined.
+        if (allocated(this%linear_solver)) &
+            allocate(solver, source = this%linear_solver)
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine sss_set_default_linear_solver(this)
+        !! Replaces the stored solver with a fresh default GMRES solver.
+        class(sparse_system_solver), intent(inout) :: this
+            !! The sparse nonlinear solver.
+        type(sparse_gmres_solver) :: solver
+        call this%set_linear_solver(solver)
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    pure logical function sss_is_linear_solver_defined(this)
+        !! Returns whether a linear solver has been assigned.
+        class(sparse_system_solver), intent(in) :: this
+            !! The sparse nonlinear solver.
+        sss_is_linear_solver_defined = allocated(this%linear_solver)
+    end function
+
+! ------------------------------------------------------------------------------
+    subroutine sss_solve_linear_system(this, a, b, x, tol, flag)
+        !! Solves A*X=B with the stored solver, creating the default if needed.
+        !! A and B may change on every call, including their dimensions.
+        !! The caller must provide a valid nonempty square CSR matrix, matching
+        !! vectors, and a finite tolerance in (0,1). The caller must also
+        !! check the true residual when its algorithm requires that guarantee.
+        !! A zero flag indicates success; nonzero indicates failure.
+        class(sparse_system_solver), intent(inout) :: this
+            !! The sparse nonlinear solver.
+        type(csr_matrix), intent(in) :: a
+            !! The current matrix.
+        real(real64), intent(in), dimension(:) :: b
+            !! The right-hand side.
+        real(real64), intent(out), dimension(:) :: x
+            !! The solution, defined on success.
+        real(real64), intent(in) :: tol
+            !! Required relative residual tolerance in (0,1).
+        integer, intent(out) :: flag
+            !! Zero for success; nonzero for failure.
+        if (.not.allocated(this%linear_solver)) &
+            call this%set_default_linear_solver()
+        call this%linear_solver%solve(a, b, x, tol, flag)
+    end subroutine
+
+! ******************************************************************************
+! SPARSE LINE SEARCH SETTINGS
+! ------------------------------------------------------------------------------
+    subroutine slss_get_line_search(this, ls)
+        !! Gets a copy of the configured line search.
+        class(sparse_line_search_solver), intent(in) :: this
+            !! The sparse solver.
+        class(line_search), allocatable, intent(out) :: ls
+            !! The copy, unallocated if no line search is configured.
+        call this%search_settings%get_line_search(ls)
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine slss_set_line_search(this, ls)
+        !! Sets a copy of the line search.
+        class(sparse_line_search_solver), intent(inout) :: this
+            !! The sparse solver.
+        class(line_search), intent(in) :: ls
+            !! The line search to copy.
+        call this%search_settings%set_line_search(ls)
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine slss_set_default(this)
+        !! Configures the default line search.
+        class(sparse_line_search_solver), intent(inout) :: this
+            !! The sparse solver.
+        type(line_search) :: ls
+        call this%set_line_search(ls)
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    pure logical function slss_is_defined(this)
+        !! Returns whether a line search is configured.
+        class(sparse_line_search_solver), intent(in) :: this
+            !! The sparse solver.
+        slss_is_defined = this%search_settings%is_line_search_defined()
+    end function
+
+! ------------------------------------------------------------------------------
+    pure logical function slss_get_use_search(this)
+        !! Returns whether line search is enabled.
+        class(sparse_line_search_solver), intent(in) :: this
+            !! The sparse solver.
+        slss_get_use_search = this%search_settings%get_use_line_search()
+    end function
+
+! ------------------------------------------------------------------------------
+    subroutine slss_set_use_search(this, x)
+        !! Enables or disables the line search.
+        class(sparse_line_search_solver), intent(inout) :: this
+            !! The sparse solver.
+        logical, intent(in) :: x
+            !! True to enable line search; false to disable it.
+        call this%search_settings%set_use_line_search(x)
+    end subroutine
+
 ! ******************************************************************************
 ! SPARSE_NEWTON_SOLVER
 ! ------------------------------------------------------------------------------
@@ -175,27 +400,23 @@ contains
 
                 call this%allocate_workspace(nvar)
 
-                ! Prepare the current Jacobian and its ILUT preconditioner
+                ! Solve the Newton system with the configured linear solver.
                 this%xold = x
                 fold = f
                 if (validate_csr_storage(this%jac) /= 0) then
                     flag = 1
                     exit
                 end if
-                this%jac_operator = csr_operator(this%jac)
-                call lu_factor(this%jac, this%ilu_factors, this%ilu_upper_rows, &
-                    droptol = epsilon(rnorm), flag = lflag)
+                this%rhs = -fvec
+                if (.not.allocated(this%linear_solver)) &
+                    call this%set_default_linear_solver()
+                call this%linear_solver%solve( &
+                    this%jac, this%rhs, this%dir, rtol, lflag)
                 if (lflag /= 0) then
                     flag = 1
                     exit
                 end if
-                this%ilu_operator = ilu_preconditioner(this%ilu_factors, &
-                    this%ilu_upper_rows)
-                this%rhs = -fvec
-                call gmres_solve(this%jac_operator, this%rhs, this%dir, &
-                    preconditioner = this%ilu_operator, tol = rtol, &
-                    im = min(nvar, 50), maxits = 200, flag = lflag)
-                if (lflag /= 0) then
+                if (.not.all(ieee_is_finite(this%dir))) then
                     flag = 1
                     exit
                 end if
@@ -303,9 +524,9 @@ contains
 
         ! Local Variables
         call resize_real(this%xold, n)
+        call resize_real(this%dir, n)
         call resize_real(this%jdir, n)
         call resize_real(this%rhs, n)
-        call resize_int(this%ilu_upper_rows, n)
     end subroutine
 
 ! ------------------------------------------------------------------------------

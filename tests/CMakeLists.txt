@@ -67,7 +67,9 @@ add_test(
 set_tests_properties(nonlin_newton_line_search PROPERTIES TIMEOUT 30)
 add_executable(nonlin_test_sparse_solver nonlin_test_sparse_solver.f90)
 target_link_libraries(nonlin_test_sparse_solver nonlin)
-foreach(case root nonlinear no_line_search backtrack linear large_sparse reuse optional_arguments scaled ill_conditioned
+foreach(case root nonlinear no_line_search backtrack linear large_sparse reuse
+    base_linear custom_solver custom_failure custom_inaccurate custom_nonfinite
+    custom_accurate custom_over_tolerance optional_arguments scaled ill_conditioned
     large_residual zero_jacobian nonfinite_jacobian nonfinite_residual nonfinite_initial
     nonfinite_trial singular unallocated_jacobian wrong_jacobian_shape malformed_jacobian
     max_evaluations backtrack_budget)

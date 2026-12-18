@@ -1,7 +1,65 @@
+module custom_sparse_solver_test
+    !! Test implementation of the extensible sparse linear solver contract.
+    use iso_fortran_env, only : real64
+    use ieee_arithmetic, only : ieee_value, ieee_quiet_nan
+    use nonlin_sparse_solve, only : sparse_linear_solver
+    use linalg, only : csr_matrix
+    implicit none
+
+    type, extends(sparse_linear_solver) :: diagonal_solver
+        !! Diagonal test solver with configurable failure modes and call state.
+        integer :: calls = 0
+            !! Number of linear solves.
+        integer :: last_size = 0
+            !! Size passed to the most recent solve.
+        integer :: mode = 0
+            !! Selects a successful solve or a test failure mode.
+        real(real64) :: last_tolerance = 0.0d0
+            !! Tolerance passed to the most recent solve.
+    contains
+        procedure :: solve => diagonal_solve
+    end type
+contains
+    subroutine diagonal_solve(this, a, b, x, tol, flag)
+        !! Solves the diagonal test system or produces a configured failure.
+        class(diagonal_solver), intent(inout) :: this
+            !! Test solver and call counters.
+        type(csr_matrix), intent(in) :: a
+            !! Diagonal CSR matrix.
+        real(real64), intent(in), dimension(:) :: b
+            !! Right-hand side.
+        real(real64), intent(out), dimension(:) :: x
+            !! Solution or deliberately inaccurate test result.
+        real(real64), intent(in) :: tol
+            !! Requested relative residual tolerance.
+        integer, intent(out) :: flag
+            !! Zero for success; nonzero for the configured failure.
+        integer :: i
+
+        this%calls = this%calls + 1
+        this%last_size = size(b)
+        this%last_tolerance = tol
+        flag = 0
+        if (this%mode == 1) then
+            flag = 1
+            return
+        end if
+        do i = 1, size(b)
+            x(i) = b(i) / a%values(a%row_indices(i))
+        end do
+        if (this%mode == 2) x = 0.5d0 * x
+        if (this%mode == 3) x = ieee_value(0.0d0, ieee_quiet_nan)
+        if (this%mode == 4) x = (1.0d0 - 0.5d0 * tol) * x
+        if (this%mode == 5) x = (1.0d0 - 2.0d0 * tol) * x
+    end subroutine
+end module
+
 program nonlin_test_sparse_solver
     use iso_fortran_env, only : real64
     use ieee_arithmetic, only : ieee_is_nan, ieee_is_finite, ieee_value, ieee_quiet_nan
-    use nonlin_sparse_solve, only : sparse_newton_solver
+    use nonlin_sparse_solve, only : sparse_newton_solver, &
+        sparse_linear_solver, sparse_system_solver, sparse_gmres_solver
+    use custom_sparse_solver_test, only : diagonal_solver
     use nonlin_multi_eqn_mult_var, only : vecfcn_helper, vecfcn
     use nonlin_types, only : iteration_behavior
     use nonlin_linesearch, only : line_search
@@ -14,6 +72,9 @@ program nonlin_test_sparse_solver
     end type
 
     type(sparse_newton_solver) :: solver
+    type(diagonal_solver) :: custom
+    class(sparse_linear_solver), allocatable :: stored
+    class(sparse_system_solver), allocatable :: base
     type(vecfcn_helper) :: fcn
     type(iteration_behavior) :: ib
     type(line_search) :: ls
@@ -134,6 +195,107 @@ program nonlin_test_sparse_solver
         call solver%solve(fcn, x, f, ib, data)
         call require(ib%converge_on_fcn .and. maxval(abs(x - 1.0d0)) < 1.0d-8, &
             "reused solver failed after resize")
+    case ("base_linear")
+        block
+            type(csr_matrix) :: a
+            real(real64) :: b(2), solution(2)
+            integer :: flag
+            allocate(base, source = solver)
+            a = create_empty_csr_matrix(2, 2, 2)
+            a%row_indices = [1, 2, 3]
+            a%column_indices = [1, 2]
+            a%values = [2.0d0, 4.0d0]
+            b = [2.0d0, 8.0d0]
+            call base%solve_linear_system(a, b, solution, 1.0d-8, flag)
+            call require(flag == 0, "default linear solver returned failure")
+            call require( &
+                maxval(abs(solution - [1.0d0, 2.0d0])) < 1.0d-8, &
+                "base failed to use the default linear solver")
+            call require(base%is_linear_solver_defined(), &
+                "default linear solver was not retained")
+            call base%set_linear_solver(custom)
+            call base%solve_linear_system(a, b, solution, 1.0d-8, flag)
+            call require(flag == 0, "custom linear solver returned failure")
+            call require( &
+                maxval(abs(solution - [1.0d0, 2.0d0])) < 1.0d-8, &
+                "base failed to use the custom linear solver")
+        end block
+    case ("custom_solver")
+        allocate(base, source = solver)
+        call require( &
+            .not.base%is_linear_solver_defined(), &
+            "unexpected initial linear solver" &
+        )
+        deallocate(base)
+        call solver%set_linear_solver(custom)
+        custom%mode = 1
+        call solver%solve(fcn, x, f, ib, data)
+        call require(ib%converge_on_fcn .and. maxval(abs(x - 2.0d0)) < 1.0d-7, &
+            "custom linear solver failed")
+        call solver%get_linear_solver(stored)
+        select type (stored)
+        type is (diagonal_solver)
+            call require( &
+                stored%calls == njac .and. stored%calls > 1, &
+                "solver state not retained" &
+            )
+            call require(stored%mode == 0, "setter did not copy solver")
+            call require( &
+                stored%last_tolerance == sqrt(epsilon(1.0d0)), &
+                "incorrect linear tolerance" &
+            )
+        class default
+            call require(.false., "wrong stored solver type")
+        end select
+        deallocate(x, f)
+        n = 7
+        allocate(x(n), f(n))
+        x = 1.0d0
+        call fcn%set_fcn(residual, n, n)
+        call solver%solve(fcn, x, f, ib, data)
+        call require(ib%converge_on_fcn .and. maxval(abs(x - 2.0d0)) < 1.0d-7, &
+            "custom solver failed after resize")
+        call solver%get_linear_solver(stored)
+        select type (stored)
+        type is (diagonal_solver)
+            call require( &
+                stored%calls == njac .and. stored%last_size == n, &
+                "solver state lost on resize" &
+            )
+        class default
+            call require(.false., "wrong stored solver type after resize")
+        end select
+        call solver%set_default_linear_solver()
+        call solver%get_linear_solver(stored)
+        select type (stored)
+        type is (sparse_gmres_solver)
+        class default
+            call require(.false., "default solver was not restored")
+        end select
+    case ("custom_accurate")
+        custom%mode = 4
+        call solver%set_linear_solver(custom)
+        call solver%solve(fcn, x, f, ib, data)
+        call require(ib%converge_on_fcn .and. maxval(abs(x - 2.0d0)) < 1.0d-7, &
+            "custom solver within tolerance was rejected")
+    case ("custom_failure", "custom_inaccurate", "custom_nonfinite", &
+        "custom_over_tolerance")
+        if (test_name == "custom_failure") custom%mode = 1
+        if (test_name == "custom_inaccurate") custom%mode = 2
+        if (test_name == "custom_nonfinite") custom%mode = 3
+        if (test_name == "custom_over_tolerance") custom%mode = 5
+        call solver%set_linear_solver(custom)
+        call solver%solve(fcn, x, f, ib, data)
+        call require( &
+            all(ieee_is_nan(f)), &
+            "invalid custom solver result not reported" &
+        )
+        call require(.not.ib%converge_on_fcn .and. .not.ib%converge_on_chng, &
+            "invalid custom solver result reported convergence")
+        call require( &
+            nfcn == 1 .and. njac == 1, &
+            "invalid custom result was used" &
+        )
     case ("zero_jacobian", "nonfinite_jacobian", "nonfinite_residual", "singular", &
         "unallocated_jacobian", "wrong_jacobian_shape", "malformed_jacobian")
         call solver%solve(fcn, x, f, ib, data)
