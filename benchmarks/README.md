@@ -93,16 +93,14 @@ flags, thread settings, iteration counts and accuracy alongside timings.
 
 ## Initial compiler comparison
 
-Measured 18 December 2026 on Windows 10 22H2, Intel Core i7-4790K (four cores,
+Measured on Windows 10 22H2, Intel Core i7-4790K (four cores,
 eight logical processors). NONLIN was revision `6fc1844` plus this benchmark
 harness; LINALG was `1b2417da`, autodiff `95ad1a7`, and ARPACK `315a4ac`.
 GNU Fortran 15.2.0 and Intel IFX 2026.2.1 used Ninja, static
 `RelWithDebInfo` builds, IPO disabled, and the same Intel oneMKL 2026.0.2
 `mkl_rt`. Fortran flags included `-O2 -g` for GNU and `/O2 /debug:full` for
 IFX. The builds used their respective OpenMP runtimes; one OpenMP and one
-sequential MKL thread were selected as above. IFX emitted an existing warning
-that `/qopenmp` was ignored; its build also passed `/Qopenmp` and `-Qiopenmp`.
-Compiler defaults and runtime differences are part of this comparison.
+sequential MKL thread were selected as above.
 
 Each entry is the median of three independent process runs, ordered GNU/IFX,
 IFX/GNU, GNU/IFX. Each process averaged five timed solves after one warm-up.
