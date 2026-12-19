@@ -93,7 +93,7 @@ add_executable(nonlin_test_jfnk nonlin_test_jfnk.f90)
 target_link_libraries(nonlin_test_jfnk nonlin)
 foreach(case helper dense_precedence dense_threads dense_failure dense_newton dense_quasi
     dense_least dense_constrained dense_continuation ad fd user preconditioner
-    budget product_failure preconditioner_failure reuse backtrack stagnation
+    budget budget_ad budget_fd product_failure preconditioner_failure reuse backtrack stagnation
     ad_large sparse_both no_search root args args_ad)
     add_test(
         NAME nonlin_jfnk_${case}
