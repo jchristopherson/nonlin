@@ -280,7 +280,8 @@ program nonlin_test_jfnk
             end if
             call require(ib%jacobian_count == 0, "unexpected Jacobian")
             if (ib%fcn_count /= real_calls + ad_calls) &
-                print *, "reported, real, AD evaluations:", ib%fcn_count, real_calls, ad_calls
+                print *, "reported, real, AD evaluations, JVPs, iterations:", &
+                    ib%fcn_count, real_calls, ad_calls, products, ib%iter_count
             call require(ib%fcn_count == real_calls + ad_calls, &
                 "function evaluation count incorrect")
             if (test_name == "preconditioner") &

@@ -43,11 +43,11 @@ jobs:
             shared: true
           - os: macos-latest
             compiler: gcc
-            version: '15'
+            version: '14'
             shared: false
           - os: macos-latest
             compiler: gcc
-            version: '15'
+            version: '14'
             shared: true
           - os: windows-latest
             compiler: gcc
