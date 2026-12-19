@@ -324,7 +324,7 @@ contains
             !! Optional iteration statistics.
         class(*), optional, target, intent(in) :: args
             !! Optional context accessible to callbacks during this call.
-        type(jvp_context), target :: context
+        type(jvp_context), allocatable, target :: context
         type(jvp_operator), target :: op
         type(iteration_behavior) :: lib
         class(line_search), allocatable :: ls
@@ -339,6 +339,7 @@ contains
         if (n < 1 .or. fcn%get_equation_count() /= n) &
             error stop NL_INVALID_INPUT_ERROR
         if (size(x) /= n .or. size(fvec) /= n) error stop NL_ARRAY_SIZE_ERROR
+        allocate(context)
         context%budget = this%get_max_fcn_evals()
         if (context%budget < 1) error stop NL_INVALID_INPUT_ERROR
         if (present(ib)) call ib%initialize(context%budget)
