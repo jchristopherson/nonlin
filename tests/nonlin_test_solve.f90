@@ -52,13 +52,239 @@ module nonlin_test_solve
     public :: test_constrained_least_squares_3
     public :: test_constrained_least_squares_4
     public :: test_constrained_least_squares_bounds
+    public :: test_constrained_trust_region
+    public :: test_constrained_projected_gradient
     public :: test_vector_solvers_ad
     public :: test_vector_solver_robustness
     public :: test_newton_line_search
     public :: test_newton_line_search_invalid
     integer :: vector_ad_calls = 0, vector_jac_calls = 0
     integer :: newton_line_search_calls = 0
+    integer :: constrained_trial_count = 0
+    real(real64) :: constrained_first_trial(2), constrained_later_trial
 contains
+    subroutine constrained_gradient_fcn(x, f, args)
+        !! Evaluates a linear residual with an optional constant residual.
+        real(real64), intent(in), dimension(:) :: x
+            !! Current solution estimate.
+        real(real64), intent(out), dimension(:) :: f
+            !! Residual vector.
+        class(*), intent(in), optional :: args
+            !! Real-valued target for the linear residual.
+
+        select type (args)
+        type is (real(real64))
+            f(1) = x(1) - args
+        class default
+            error stop "Missing projected-gradient test target"
+        end select
+        if (size(f) > 1) f(2) = 1.0d0
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine constrained_gradient_jac(x, jac, args)
+        !! Evaluates the Jacobian of the projected-gradient test problem.
+        real(real64), intent(in), dimension(:) :: x
+            !! Current solution estimate.
+        real(real64), intent(out), dimension(:,:) :: jac
+            !! Residual Jacobian.
+        class(*), intent(in), optional :: args
+            !! Unused callback data.
+
+        jac = 0.0d0
+        jac(1,1) = 1.0d0
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    function test_constrained_projected_gradient() result(rst)
+        !! Checks projected stationarity and nonstationary small reductions.
+        type(vecfcn_helper) :: equations
+        type(constrained_least_squares_solver) :: solver
+        type(iteration_behavior) :: ib
+        procedure(vecfcn), pointer :: callback
+        procedure(jacobianfcn), pointer :: jacobian_callback
+        real(real64) :: x(1), f(2)
+        logical :: rst
+
+        rst = .false.
+        callback => constrained_gradient_fcn
+        jacobian_callback => constrained_gradient_jac
+        call equations%set_fcn(callback, 1, 1)
+        call equations%set_jacobian(jacobian_callback)
+        call solver%set_lower_limits([0.0d0])
+        call solver%set_upper_limits([1.0d0])
+        call solver%set_max_fcn_evals(2)
+
+        ! A tiny accepted reduction must not certify a nonstationary point.
+        call solver%set_trust_region_radius(1.0d-9)
+        x = 0.5d0
+        call solver%solve(equations, x, f(1:1), ib, args = 2.0d0)
+        if (ib%converge_on_fcn .or. ib%converge_on_chng .or. &
+            ib%converge_on_zero_diff .or. .not.ieee_is_nan(f(1))) then
+            print *, "Nonstationary small reduction reported convergence"
+            return
+        end if
+
+        ! A small accepted step also requires projected stationarity.
+        call solver%set_trust_region_radius(0.1d0)
+        call solver%set_var_tolerance(1.0d0)
+        x = 0.5d0
+        call solver%solve(equations, x, f(1:1), ib, args = 2.0d0)
+        if (ib%converge_on_fcn .or. ib%converge_on_chng .or. &
+            ib%converge_on_zero_diff .or. .not.ieee_is_nan(f(1))) then
+            print *, "Nonstationary small step reported convergence"
+            return
+        end if
+        call solver%set_var_tolerance(1.0d-12)
+
+        ! The final accepted step reaches an upper-bound minimum with f /= 0.
+        call solver%set_trust_region_radius(1.0d0)
+        x = 0.5d0
+        call solver%solve(equations, x, f(1:1), ib, args = 2.0d0)
+        if (.not.(ib%converge_on_fcn .or. ib%converge_on_chng .or. &
+            ib%converge_on_zero_diff) .or. abs(x(1) - 1.0d0) > 1.0d-12 &
+            .or. abs(f(1) + 1.0d0) > 1.0d-12) then
+            print *, "Upper-bound stationarity was not detected"
+            return
+        end if
+
+        ! A lower-bound minimum can be stationary before taking any step.
+        x = 0.0d0
+        call solver%solve(equations, x, f(1:1), ib, args = -1.0d0)
+        if (.not.ib%converge_on_zero_diff .or. abs(f(1) - 1.0d0) > &
+            1.0d-12) then
+            print *, "Lower-bound stationarity was not detected"
+            return
+        end if
+
+        ! An interior least-squares minimum need not have zero residual.
+        call equations%set_fcn(callback, 2, 1)
+        call equations%set_jacobian(jacobian_callback)
+        x = 0.5d0
+        call solver%solve(equations, x, f, ib, args = 0.5d0)
+        if (.not.ib%converge_on_zero_diff .or. &
+            maxval(abs(f - [0.0d0, 1.0d0])) > 1.0d-12) then
+            print *, "Interior stationarity was not detected"
+            return
+        end if
+
+        ! Gradient components use the documented variable scale.
+        call equations%set_fcn(callback, 1, 1)
+        call equations%set_jacobian(jacobian_callback)
+        call solver%set_lower_limits([-2000.0d0])
+        call solver%set_upper_limits([2000.0d0])
+        call solver%set_max_fcn_evals(1)
+        call solver%set_gradient_tolerance(5.0d-4)
+        x = 1000.0d0
+        call solver%solve(equations, x, f(1:1), ib, args = 1001.0d0)
+        if (ib%converge_on_fcn .or. ib%converge_on_chng .or. &
+            ib%converge_on_zero_diff .or. .not.ieee_is_nan(f(1))) then
+            print *, "Projected gradient exceeded tolerance"
+            return
+        end if
+        call solver%set_gradient_tolerance(2.0d-3)
+        x = 1000.0d0
+        call solver%solve(equations, x, f(1:1), ib, args = 1001.0d0)
+        if (.not.ib%converge_on_zero_diff .or. ib%fcn_count /= 1 .or. &
+            abs(f(1) + 1.0d0) > 1.0d-12) then
+            print *, "Scaled projected gradient was not detected"
+            return
+        end if
+        rst = .true.
+    end function
+
+! ------------------------------------------------------------------------------
+    subroutine constrained_trust_fcn(x, f, args)
+        !! Evaluates the linear dogleg and narrow-valley test problems.
+        real(real64), intent(in), dimension(:) :: x
+            !! Current solution estimate.
+        real(real64), intent(out), dimension(:) :: f
+            !! Residual vector.
+        class(*), intent(in), optional :: args
+            !! Unused callback data.
+
+        constrained_trial_count = constrained_trial_count + 1
+        if (size(x) == 2) then
+            if (constrained_trial_count == 2) constrained_first_trial = x
+            f = [x(1) - 1.0d0, 3.0d0 * (x(2) - 1.5d0)]
+        else
+            if (constrained_trial_count == 13) constrained_later_trial = x(1)
+            f(1) = 1.0d0 - x(1) + 50000.0d0 * x(1)**2
+        end if
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine constrained_trust_jac(x, jac, args)
+        !! Evaluates the exact Jacobian of the trust-region test problems.
+        real(real64), intent(in), dimension(:) :: x
+            !! Current solution estimate.
+        real(real64), intent(out), dimension(:,:) :: jac
+            !! Residual Jacobian.
+        class(*), intent(in), optional :: args
+            !! Unused callback data.
+
+        jac = 0.0d0
+        if (size(x) == 2) then
+            jac(1,1) = 1.0d0
+            jac(2,2) = 3.0d0
+        else
+            jac(1,1) = -1.0d0 + 100000.0d0 * x(1)
+        end if
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    function test_constrained_trust_region() result(rst)
+        !! Checks scaled dogleg interpolation and rejected-step radius updates.
+        type(vecfcn_helper) :: equations
+        type(constrained_least_squares_solver) :: solver
+        procedure(vecfcn), pointer :: callback
+        procedure(jacobianfcn), pointer :: jacobian_callback
+        real(real64) :: x(2), f(2), step(2)
+        real(real64) :: x1(1), f1(1)
+        logical :: rst
+
+        rst = .false.
+        callback => constrained_trust_fcn
+        jacobian_callback => constrained_trust_jac
+        call equations%set_fcn(callback, 2, 2)
+        call equations%set_jacobian(jacobian_callback)
+        call solver%set_lower_limits([0.0d0, 0.0d0])
+        call solver%set_upper_limits([10.0d0, 10.0d0])
+        call solver%set_trust_region_radius(2.5d0)
+        call solver%set_max_fcn_evals(2)
+        x = [0.25d0, 0.5d0]
+        constrained_trial_count = 0
+        constrained_first_trial = -1.0d0
+        call solver%solve(equations, x, f)
+        step = constrained_first_trial - [0.25d0, 0.5d0]
+        if (constrained_trial_count < 2 .or. &
+            abs(norm2(step * [4.0d0, 2.0d0]) - 2.5d0) > 1.0d-10 .or. &
+            maxval(abs(step - [0.3726593629321158d0, &
+                1.0034938947876655d0])) > 1.0d-10) then
+            print *, "Scaled dogleg step is incorrect:", step
+            return
+        end if
+
+        call equations%set_fcn(callback, 1, 1)
+        call equations%set_jacobian(jacobian_callback)
+        call solver%set_lower_limits([-1.0d0])
+        call solver%set_upper_limits([1.0d0])
+        call solver%set_trust_region_radius(0.05d0)
+        call solver%set_max_fcn_evals(13)
+        x1 = 0.0d0
+        constrained_trial_count = 0
+        constrained_later_trial = -1.0d0
+        call solver%solve(equations, x1, f1)
+        if (constrained_trial_count < 13 .or. &
+            abs(constrained_later_trial - 0.00625d0) > 1.0d-12) then
+            print *, "Rejected step did not shrink radius:", &
+                constrained_later_trial
+            return
+        end if
+        rst = .true.
+    end function
+
+! ------------------------------------------------------------------------------
     subroutine newton_line_search_fcn(x, f, args)
         real(real64), intent(in) :: x(:)
         real(real64), intent(out) :: f(:)

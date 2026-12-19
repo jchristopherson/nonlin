@@ -278,18 +278,25 @@ All six combinations reached the upper bound with projected gradient zero
 and maximum residual `0.292`, taking 19 iterations per solve. GNU analytic
 ranged from 0.141 to 0.259 ms; these short measurements are noisy.
 
-**Correctness limitation:** On the same active-bound problem with 128 variables
-and the analytical Jacobian, the current constrained solver reports
-`converge_on_fcn` before reaching the known optimum. GNU returned a solution
-range `[0.57535, 0.8]` with maximum error and projected-gradient norm about
-`0.22465`; IFX returned `[0.59507, 0.8]`, both about `0.20493`. The harness
-rejects these results rather than reporting timings. This is a separate
-correctness issue, not a performance result; it also reproduced at 32 and 64
-variables. Reproduce with:
+**Historical correctness failure:** On the 128-variable active-bound problem,
+the measured solver version reported `converge_on_fcn` before reaching the
+known optimum. GNU returned a solution range `[0.57535, 0.8]` with maximum
+error and projected-gradient norm about `0.22465`; IFX returned
+`[0.59507, 0.8]`, both about `0.20493`. The harness rejected these results.
+The failure also reproduced at 32 and 64 variables.
+
+The solver now checks the scaled projected gradient at the returned point
+before reporting convergence. The 128-variable active case subsequently
+passed with analytic, FD and AD Jacobians on both compilers, with maximum
+solution error and unscaled projected-gradient norm at most `1.111e-16`.
+These are correctness checks, not new timing measurements. Reproduce with:
 
 ```powershell
 & $bin constrained 128 1 analytic active
 ```
+
+The timing and profile results above were collected before the convergence
+and trust-region fixes and have not been remeasured.
 
 ### Dense profile observations and opportunities
 

@@ -63,6 +63,13 @@ if (BUILD_TESTING)
         set_tests_properties(benchmark_dense_constrained_active_${derivative}
             PROPERTIES ENVIRONMENT
             "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+        add_test(NAME benchmark_dense_constrained_active_large_${derivative}
+            COMMAND $<TARGET_FILE:dense_solver_benchmark>
+                constrained 128 1 ${derivative} active)
+        set_tests_properties(
+            benchmark_dense_constrained_active_large_${derivative}
+            PROPERTIES ENVIRONMENT
+            "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endforeach()
     add_test(NAME benchmark_dense_invalid
         COMMAND $<TARGET_FILE:dense_solver_benchmark> newton 0)

@@ -81,9 +81,17 @@ module nonlin_least_squares
         !! $$ p_{sd} = -\alpha g, \qquad g = J^T r, \qquad \alpha = \frac{\|g\|^2}{\|Jg\|^2} $$
         !! and a dogleg combination
         !! $$ p = p_{sd} + t \left( p_{gn} - p_{sd} \right) $$
-        !! with \(t\) chosen so that \(\|p\| = \Delta\).  If the trust-region step
+        !! with \(t\) chosen so that \(\|S p\| = \Delta\), where \(S\) is the
+        !! bound-dependent diagonal scaling matrix.  If the trust-region step
         !! is rejected, a backtracking line search is used to improve the
         !! step acceptance.
+        !!
+        !! Convergence requires the infinity norm of the projected gradient
+        !! \(x - P_{[x^L,x^U]}(x - J^T r)\), with each component divided by
+        !! \(\max(1, |x_i|)\), to be no greater than the gradient tolerance.
+        !! Small steps or reductions alone do not establish convergence.
+        !! The Jacobian is evaluated at the final point, including when the
+        !! function-evaluation limit is reached.
         real(real64), private :: m_delta = 1.0d0
             !! The damping parameter.
         real(real64), private :: m_scaling = 1.0d0
@@ -1005,7 +1013,8 @@ contains
         real(real64), parameter :: ls_beta = 0.5d0
 
         ! Local Variables
-        logical :: converged, xcnvrg, fcnvrg, gcnvrg
+        logical :: converged, xcnvrg, fcnvrg, gcnvrg, accepted, trust_step
+        logical :: small_step, small_reduction
         integer :: k, neqn, nvar, neval, iter, njac, maxeval, flag
         real(real64) :: xnorm, fnorm, gnorm, factor, fnewnorm, ftol, gtol, &
             xtol, actred, prered, rho, delta, stepscale, dderiv
@@ -1018,6 +1027,8 @@ contains
         xcnvrg = .false.
         fcnvrg = .false.
         gcnvrg = .false.
+        small_step = .false.
+        small_reduction = .false.
         neqn = fcn%get_equation_count()
         nvar = fcn%get_variable_count()
         neval = 0
@@ -1087,10 +1098,28 @@ contains
             njac = njac + 1
             if (.not.all(ieee_is_finite(jac))) exit outer
 
+            call dgemv('T', neqn, nvar, 1.0d0, jac, neqn, fvec, 1, &
+                0.0d0, g, 1)
+            if (.not.is_finite_array(g)) exit outer
+            gnorm = projected_gradient_norm(x, g, xl, xu)
+
             ! Print iteration status
             if (this%get_print_status()) then
                 call print_status(iter, neval, njac, xnorm, fnorm)
             end if
+
+            if (gnorm <= gtol) then
+                converged = .true.
+                if (small_step) then
+                    xcnvrg = .true.
+                else if (small_reduction) then
+                    fcnvrg = .true.
+                else
+                    gcnvrg = .true.
+                end if
+                exit outer
+            end if
+            if (neval >= maxeval) exit outer
 
             ! Compute the QR factorization of J
             call qr_factor(jac, tau = tau, qr = qr)
@@ -1103,8 +1132,8 @@ contains
                 prered)
             if (.not.all(ieee_is_finite(p)) .or. .not.all(ieee_is_finite(g))) exit outer
             xnorm = scaled_norm(p, s)
-            gnorm = norm2(g)
             xnew = x + p
+            call this%apply_limits(xnew)
 
             ! Update the residual
             call fcn%fcn(xnew, fnew, args)
@@ -1121,19 +1150,23 @@ contains
 
             ! Update the trust region radius
             if (rho < 0.25d0) then
-                delta = max(0.25d0, 1.0d-12)
+                delta = max(0.25d0 * delta, 1.0d-12)
             else if (rho > 0.75d0 .and. abs(xnorm - delta) < 1.0d-12 * delta) then
                 delta = min(2.0d0 * delta, delta_max)
             end if
 
             ! Accept the step?
+            accepted = .false.
+            trust_step = .false.
             if (rho > eta .and. fnewnorm <= fnorm) then
                 ! Accept the trust-region step
+                xnorm = scaled_norm(xnew - x, s)
                 x = xnew
-                call this%apply_limits(x)
                 fvec = fnew
                 fnorm = fnewnorm
                 iter = iter + 1
+                accepted = .true.
+                trust_step = .true.
             else
                 ! Try an Armijo backtracking step along p
                 dderiv = dot_product(g, p)
@@ -1151,13 +1184,15 @@ contains
                         fnewnorm = norm2(fnew)
                         if (fnewnorm <= fnorm + ls_cl * stepscale * dderiv) then
                             ! Accept the line-search step
+                            xnorm = scaled_norm(xnew - x, s)
                             x = xnew
                             fvec = fnew
                             fnorm = fnewnorm
                             iter = iter + 1
+                            accepted = .true.
 
                             ! Modestly adjust the trust-region radius
-                            delta = max(stepscale * xnorm, 1.0d-12)
+                            delta = max(xnorm, 1.0d-12)
                             exit backtrack
                         end if
                         stepscale = stepscale * ls_beta
@@ -1174,28 +1209,14 @@ contains
                 exit outer
             end if
 
-            ! Test for convergence
+            ! Stationarity is checked with the Jacobian at the accepted point.
             if (present(ib)) then
                 call ib%log_iteration(fnewnorm, xnorm, gnorm)
             end if
-            if (xnorm <= xtol) then
-                converged = .true.
-                xcnvrg = .true.
-                exit outer
-            end if
-            if (abs(actred) <= ftol .and. abs(prered) <= ftol .and. &
-                0.5d0 * rho <= 1.0d0) &
-            then
-                converged = .true.
-                fcnvrg = .true.
-                exit outer
-            end if
-            if (gnorm <= gtol) then
-                converged = .true.
-                gcnvrg = .true.
-                exit outer
-            end if
-            if (neval >= maxeval) exit outer
+            small_step = accepted .and. xnorm <= xtol
+            small_reduction = accepted .and. trust_step .and. &
+                abs(actred) <= ftol .and. abs(prered) <= ftol .and. &
+                0.5d0 * rho <= 1.0d0
         end do outer
 
     900     continue
@@ -1219,6 +1240,52 @@ contains
 
 ! ******************************************************************************
 ! HELPER ROUTINES
+! ------------------------------------------------------------------------------
+    pure function projected_gradient_norm(x, g, xl, xu) result(rst)
+        !! Computes the scaled infinity norm of the box-projected gradient.
+        real(real64), intent(in), dimension(:) :: x
+            !! Feasible solution estimate.
+        real(real64), intent(in), dimension(size(x)) :: g
+            !! Gradient of one half the squared residual norm.
+        real(real64), intent(in), dimension(size(x)) :: xl
+            !! Lower variable bounds.
+        real(real64), intent(in), dimension(size(x)) :: xu
+            !! Upper variable bounds.
+        real(real64) :: rst
+            !! Maximum projected component divided by max(1, abs(x(i))).
+
+        integer :: i
+        real(real64) :: component, big
+
+        rst = 0.0d0
+        big = huge(1.0d0)
+        do i = 1, size(x)
+            ! Bound the gradient by the distance to the relevant bound without
+            ! overflowing that distance or subtracting nearly equal iterates.
+            component = abs(g(i))
+            if (g(i) > 0.0d0) then
+                if (x(i) <= xl(i)) then
+                    component = 0.0d0
+                else if (xl(i) < 0.0d0) then
+                    if (x(i) <= big + xl(i)) &
+                        component = min(component, x(i) - xl(i))
+                else
+                    component = min(component, x(i) - xl(i))
+                end if
+            else if (g(i) < 0.0d0) then
+                if (x(i) >= xu(i)) then
+                    component = 0.0d0
+                else if (xu(i) > 0.0d0) then
+                    if (x(i) >= xu(i) - big) &
+                        component = min(component, xu(i) - x(i))
+                else
+                    component = min(component, xu(i) - x(i))
+                end if
+            end if
+            rst = max(rst, component / max(1.0d0, abs(x(i))))
+        end do
+    end function
+
 ! ------------------------------------------------------------------------------
     pure function alpha_box(x, p, xl, xu) result(rst)
         !! Computes the maximum feasible alpha such that:
@@ -1348,8 +1415,8 @@ contains
             !! The N-element array containing the upper bounds.
         real(real64), intent(out), dimension(:) :: p
             !! The updated step size.
-        real(real64), intent(out), dimension(:) :: g
-            !! The N-element gradient vector.
+        real(real64), intent(inout), dimension(:) :: g
+            !! The N-element gradient, projected at active bounds on output.
         real(real64), intent(out), dimension(:) :: Jp
             !! The M-element array resulting from J * p.
         real(real64), intent(out) :: prered
@@ -1365,9 +1432,6 @@ contains
         m = size(jac, 1)
         n = size(jac, 2)
         allocate(pgn(n), psd(n), u(n), v(n), Jg(m))
-
-        ! Compute the gradient vector
-        call dgemv('T', m, n, 1.0d0, jac, m, f, 1, 0.0d0, g, 1)
 
         active_bound = .false.
         do column = 1, n
@@ -1427,7 +1491,7 @@ contains
                         end if
                     end if
                     t = max(0.0d0, min(1.0d0, t))
-                    p = psd + t * u(1:n)
+                    p = psd + t * (pgn - psd)
                 end if
             end if
         else

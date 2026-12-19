@@ -65,6 +65,18 @@ add_test(
     COMMAND $<TARGET_FILE:nonlin_test> newton_line_search
 )
 set_tests_properties(nonlin_newton_line_search PROPERTIES TIMEOUT 30)
+add_test(
+    NAME nonlin_constrained_trust_region
+    WORKING_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
+    COMMAND $<TARGET_FILE:nonlin_test> constrained_trust_region
+)
+set_tests_properties(nonlin_constrained_trust_region PROPERTIES TIMEOUT 30)
+add_test(
+    NAME nonlin_constrained_projected_gradient
+    WORKING_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
+    COMMAND $<TARGET_FILE:nonlin_test> constrained_projected_gradient
+)
+set_tests_properties(nonlin_constrained_projected_gradient PROPERTIES TIMEOUT 30)
 add_executable(nonlin_test_sparse_solver nonlin_test_sparse_solver.f90)
 target_link_libraries(nonlin_test_sparse_solver nonlin)
 foreach(case root nonlinear no_line_search backtrack linear large_sparse reuse
