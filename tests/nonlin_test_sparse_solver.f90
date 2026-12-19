@@ -16,6 +16,10 @@ module custom_sparse_solver_test
             !! Selects a successful solve or a test failure mode.
         real(real64) :: last_tolerance = 0.0d0
             !! Tolerance passed to the most recent solve.
+        real(real64) :: tolerance_history(256) = 0.0d0
+            !! Requested tolerances, in solve order.
+        real(real64) :: rhs_history(256) = 0.0d0
+            !! Right-hand-side norms, in solve order.
     contains
         procedure :: solve => diagonal_solve
     end type
@@ -37,8 +41,12 @@ contains
         integer :: i
 
         this%calls = this%calls + 1
+        if (this%calls > size(this%tolerance_history)) &
+            error stop "Test solver history exhausted"
         this%last_size = size(b)
         this%last_tolerance = tol
+        this%tolerance_history(this%calls) = tol
+        this%rhs_history(this%calls) = norm2(b)
         flag = 0
         if (this%mode == 1) then
             flag = 1
@@ -63,7 +71,8 @@ program nonlin_test_sparse_solver
     use nonlin_multi_eqn_mult_var, only : vecfcn_helper, vecfcn
     use nonlin_types, only : iteration_behavior
     use nonlin_linesearch, only : line_search
-    use linalg, only : csr_matrix, create_empty_csr_matrix
+    use linalg, only : csr_matrix, create_empty_csr_matrix, &
+        iterative_solver_info
     implicit none
 
     type problem_data
@@ -77,13 +86,15 @@ program nonlin_test_sparse_solver
     class(sparse_system_solver), allocatable :: base
     type(vecfcn_helper) :: fcn
     type(iteration_behavior) :: ib
+    type(iterative_solver_info) :: linear_info
     type(line_search) :: ls
     type(problem_data) :: data
     procedure(vecfcn), pointer :: residual
     procedure(sparse_jacobian), pointer :: jac
     character(32) :: test_name
     real(real64), allocatable :: x(:), f(:)
-    integer :: n, nfcn, njac
+    integer :: n, nfcn, njac, i, first_calls
+    real(real64) :: initial, minimum, maximum, expected
 
     call get_command_argument(1, test_name)
     n = 2
@@ -103,7 +114,8 @@ program nonlin_test_sparse_solver
         data%kind = 5
     else if (test_name == "nonfinite_residual") then
         data%kind = 6
-    else if (test_name == "scaled") then
+    else if (test_name == "scaled" .or. &
+        test_name == "adaptive_exact_step") then
         data%kind = 7
     else if (test_name == "ill_conditioned") then
         data%kind = 8
@@ -213,6 +225,17 @@ program nonlin_test_sparse_solver
                 "base failed to use the default linear solver")
             call require(base%is_linear_solver_defined(), &
                 "default linear solver was not retained")
+            call base%get_linear_solver(stored)
+            select type (stored)
+            type is (sparse_gmres_solver)
+                call stored%get_last_solve_info(linear_info)
+                call require(linear_info%converged .and. &
+                    linear_info%matvecs > 0 .and. &
+                    linear_info%preconditioner_applications > 0, &
+                    "default GMRES diagnostics were not retained")
+            class default
+                call require(.false., "wrong default linear solver type")
+            end select
             call base%set_linear_solver(custom)
             call base%solve_linear_system(a, b, solution, 1.0d-8, flag)
             call require(flag == 0, "custom linear solver returned failure")
@@ -278,6 +301,108 @@ program nonlin_test_sparse_solver
         call solver%solve(fcn, x, f, ib, data)
         call require(ib%converge_on_fcn .and. maxval(abs(x - 2.0d0)) < 1.0d-7, &
             "custom solver within tolerance was rejected")
+    case ("adaptive", "adaptive_backtrack", "adaptive_no_search")
+        call require(.not.solver%get_use_adaptive_forcing(), &
+            "adaptive forcing unexpectedly enabled")
+        call solver%set_forcing_parameters(0.2d0, 0.01d0, 0.7d0)
+        call solver%get_forcing_parameters(initial, minimum, maximum)
+        call require(initial == 0.2d0 .and. minimum == 0.01d0 .and. &
+            maximum == 0.7d0, "forcing parameters not retained")
+        call solver%set_use_adaptive_forcing(.true.)
+        call require(solver%get_use_adaptive_forcing(), &
+            "adaptive forcing not enabled")
+        custom%mode = 4
+        call solver%set_linear_solver(custom)
+        if (test_name == "adaptive_backtrack" .or. &
+            test_name == "adaptive_no_search") x = 0.1d0
+        if (test_name == "adaptive_no_search") &
+            call solver%set_use_line_search(.false.)
+        call solver%solve(fcn, x, f, ib, data)
+        call require(ib%converge_on_fcn .and. maxval(abs(f)) < 1.0d-8, &
+            "adaptive solve did not converge on residual")
+        if (test_name == "adaptive_backtrack") &
+            call require(nfcn > ib%iter_count + 1, &
+                "adaptive solve did not exercise backtracking")
+        call solver%get_linear_solver(stored)
+        select type (stored)
+        type is (diagonal_solver)
+            first_calls = stored%calls
+            call require(first_calls >= 3, "insufficient forcing updates")
+            call require(stored%tolerance_history(1) == initial, &
+                "incorrect initial forcing")
+            if (test_name == "adaptive_no_search") &
+                call require(stored%tolerance_history(2) == maximum, &
+                    "forcing cap was not applied after residual growth")
+            do i = 2, first_calls
+                expected = min(maximum, max(minimum, 0.9d0 * &
+                    (stored%rhs_history(i) / &
+                    stored%rhs_history(i-1))**1.5d0))
+                call require(abs(stored%tolerance_history(i) - expected) < &
+                    1.0d-14, "incorrect adaptive forcing update")
+            end do
+        class default
+            call require(.false., "wrong adaptive linear solver type")
+        end select
+        x = 1.0d0
+        call solver%solve(fcn, x, f, ib, data)
+        call require(ib%converge_on_fcn, "reused adaptive solver failed")
+        call solver%get_linear_solver(stored)
+        select type (stored)
+        type is (diagonal_solver)
+            call require(stored%tolerance_history(first_calls+1) == initial, &
+                "forcing history was not reset between solves")
+        class default
+            call require(.false., "wrong reused linear solver type")
+        end select
+    case ("adaptive_stagnation")
+        custom%mode = 4
+        call solver%set_linear_solver(custom)
+        call solver%set_var_tolerance(1.0d0)
+        call solver%solve(fcn, x, f, ib, data)
+        call require(ib%converge_on_chng .and. .not.ib%converge_on_fcn &
+            .and. all(ieee_is_finite(f)), &
+            "fixed mode changed its small-step behavior")
+        x = 1.0d0
+        call solver%set_use_adaptive_forcing(.true.)
+        call solver%solve(fcn, x, f, ib, data)
+        call require(all(ieee_is_nan(f)) .and. &
+            .not.ib%converge_on_chng .and. .not.ib%converge_on_fcn, &
+            "adaptive stagnation reported convergence")
+    case ("adaptive_zero_root")
+        x = 2.0d0
+        call solver%set_fcn_tolerance(0.0d0)
+        call solver%set_use_adaptive_forcing(.true.)
+        call solver%solve(fcn, x, f, ib, data)
+        call require(ib%converge_on_fcn .and. ib%iter_count == 0 &
+            .and. all(f == 0.0d0), "adaptive zero root not recognized")
+    case ("adaptive_exact_step")
+        x = 0.0d0
+        call solver%set_linear_solver(custom)
+        call solver%set_fcn_tolerance(0.0d0)
+        call solver%set_use_adaptive_forcing(.true.)
+        call solver%solve(fcn, x, f, ib, data)
+        call require(ib%converge_on_fcn .and. ib%iter_count == 1 &
+            .and. all(f == 0.0d0), "adaptive exact step not recognized")
+    case ("adaptive_reject")
+        custom%mode = 5
+        call solver%set_linear_solver(custom)
+        call solver%set_use_adaptive_forcing(.true.)
+        call solver%solve(fcn, x, f, ib, data)
+        call require(all(ieee_is_nan(f)) .and. nfcn == 1 .and. njac == 1, &
+            "inaccurate adaptive linear solve was accepted")
+        call require(.not.ib%converge_on_fcn .and. .not.ib%converge_on_chng, &
+            "inaccurate adaptive linear solve reported convergence")
+    case ("adaptive_bad_min", "adaptive_bad_initial", "adaptive_bad_max", &
+        "adaptive_nan")
+        initial = 0.1d0
+        minimum = 0.01d0
+        maximum = 0.9d0
+        if (test_name == "adaptive_bad_min") minimum = 0.0d0
+        if (test_name == "adaptive_bad_initial") initial = 0.001d0
+        if (test_name == "adaptive_bad_max") maximum = 1.0d0
+        if (test_name == "adaptive_nan") &
+            initial = ieee_value(0.0d0, ieee_quiet_nan)
+        call solver%set_forcing_parameters(initial, minimum, maximum)
     case ("custom_failure", "custom_inaccurate", "custom_nonfinite", &
         "custom_over_tolerance")
         if (test_name == "custom_failure") custom%mode = 1
@@ -302,6 +427,18 @@ program nonlin_test_sparse_solver
         call require(all(ieee_is_nan(f)), "failed solve did not return NaN residual")
         call require(.not.ib%converge_on_fcn .and. .not.ib%converge_on_chng, &
             "failed solve reported convergence")
+        if (test_name == "singular") then
+            call solver%get_linear_solver(stored)
+            select type (stored)
+            type is (sparse_gmres_solver)
+                call stored%get_last_solve_info(linear_info)
+                call require(linear_info%status /= 0 .and. &
+                    .not.linear_info%converged, &
+                    "failed linear solve diagnostics reported success")
+            class default
+                call require(.false., "wrong default linear solver type")
+            end select
+        end if
     case ("nonfinite_initial")
         x(1) = ieee_value(0.0d0, ieee_quiet_nan)
         call solver%solve(fcn, x, f, ib, data)
@@ -366,7 +503,10 @@ program nonlin_test_sparse_solver
         test_name == "missing_jacobian" .or. test_name == "nonsquare" .or. &
         test_name == "empty" .or. &
         test_name == "bad_x" .or. test_name == "bad_f" .or. &
-        test_name == "bad_budget" .or. test_name == "bad_search_budget") then
+        test_name == "bad_budget" .or. test_name == "bad_search_budget" .or. &
+        test_name == "adaptive_bad_min" .or. &
+        test_name == "adaptive_bad_initial" .or. &
+        test_name == "adaptive_bad_max" .or. test_name == "adaptive_nan") then
         print *, "Invalid input unexpectedly returned"
         stop 1
     end if

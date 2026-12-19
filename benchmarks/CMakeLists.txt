@@ -32,20 +32,44 @@ if (BUILD_SHARED_LIBS AND WIN32)
 endif()
 
 if (BUILD_TESTING)
-    foreach(problem line grid)
+    foreach(problem line grid transport)
         add_test(NAME benchmark_sparse_newton_${problem}
             COMMAND $<TARGET_FILE:sparse_newton_benchmark> ${problem} 8 2)
         add_test(NAME benchmark_sparse_newton_${problem}_profile
             COMMAND $<TARGET_FILE:sparse_newton_benchmark> ${problem} 8 2 1)
+        add_test(NAME benchmark_sparse_newton_${problem}_adaptive
+            COMMAND $<TARGET_FILE:sparse_newton_benchmark>
+                ${problem} 8 2 1 adaptive)
+        foreach(derivative ad fd)
+            add_test(NAME benchmark_jfnk_${problem}_${derivative}
+                COMMAND $<TARGET_FILE:sparse_newton_benchmark>
+                    ${problem} 8 2 0 adaptive jfnk-${derivative})
+            add_test(NAME benchmark_jfnk_${problem}_${derivative}_profile
+                COMMAND $<TARGET_FILE:sparse_newton_benchmark>
+                    ${problem} 8 2 1 adaptive jfnk-${derivative})
+            set_tests_properties(
+                benchmark_jfnk_${problem}_${derivative}
+                benchmark_jfnk_${problem}_${derivative}_profile
+                PROPERTIES ENVIRONMENT
+                "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+        endforeach()
         set_tests_properties(
             benchmark_sparse_newton_${problem}
             benchmark_sparse_newton_${problem}_profile
+            benchmark_sparse_newton_${problem}_adaptive
             PROPERTIES ENVIRONMENT
             "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endforeach()
     add_test(NAME benchmark_sparse_newton_invalid
         COMMAND $<TARGET_FILE:sparse_newton_benchmark> grid 0)
     set_tests_properties(benchmark_sparse_newton_invalid PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME benchmark_sparse_newton_invalid_forcing
+        COMMAND $<TARGET_FILE:sparse_newton_benchmark> grid 8 1 0 invalid)
+    add_test(NAME benchmark_jfnk_invalid_forcing
+        COMMAND $<TARGET_FILE:sparse_newton_benchmark>
+            grid 8 1 0 fixed jfnk-ad)
+    set_tests_properties(benchmark_sparse_newton_invalid_forcing
+        benchmark_jfnk_invalid_forcing PROPERTIES WILL_FAIL TRUE)
     foreach(solver newton quasi least constrained continuation pseudo)
         foreach(derivative analytic fd ad)
             add_test(NAME benchmark_dense_${solver}_${derivative}

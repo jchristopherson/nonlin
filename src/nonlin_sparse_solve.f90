@@ -1,6 +1,6 @@
 module nonlin_sparse_solve
     !! Extensible sparse linear and nonlinear equation solvers.
-    use iso_fortran_env, only : real64
+    use iso_fortran_env, only : real64, error_unit
     use ieee_arithmetic, only : ieee_is_nan, ieee_is_finite, ieee_value, ieee_quiet_nan
     use nonlin_error_handling
     use nonlin_linesearch
@@ -59,8 +59,11 @@ module nonlin_sparse_solve
             !! Operator representing the current preconditioner.
         real(real64), private, allocatable, dimension(:) :: solution
             !! GMRES solution workspace.
+        type(iterative_solver_info), private :: last_info
+            !! Diagnostics for the most recent GMRES call.
     contains
         procedure :: solve => sgs_solve
+        procedure, public :: get_last_solve_info => sgs_get_last_solve_info
     end type
 
     type, extends(equation_solver), abstract :: sparse_system_solver
@@ -100,6 +103,23 @@ module nonlin_sparse_solve
         !! optional line search uses the actual slope \(F^T J \Delta x\) for the
         !! inexact correction. Nonlinear iteration workspaces are retained by
         !! this type; GMRES manages its Krylov workspace per solve.
+        !!
+        !! Adaptive forcing is optional and disabled by default. When enabled,
+        !! the initial linear tolerance is 0.1, with bounds SQRT(EPSILON) and
+        !! 0.9. After an accepted step it is updated to
+        !! \(0.9(\|F_{k+1}\|_2/\|F_k\|_2)^{1.5}\), clipped to those bounds.
+        !! This is an Eisenstat-Walker-inspired rule; its parameters and
+        !! convergence depend on the problem and linear solver.
+        !! In this mode a small step without residual convergence is reported
+        !! as stagnation, rather than successful convergence.
+        logical, private :: use_adaptive_forcing = .false.
+            !! Whether to adapt the linear solve tolerance.
+        real(real64), private :: forcing_initial = 0.1d0
+            !! Initial adaptive relative tolerance.
+        real(real64), private :: forcing_min = sqrt(epsilon(1.0d0))
+            !! Lower bound on the adaptive tolerance.
+        real(real64), private :: forcing_max = 0.9d0
+            !! Upper bound on the adaptive tolerance.
         type(csr_matrix), private :: jac
             !! The Jacobian matrix
         real(real64), private, allocatable, dimension(:) :: xold
@@ -112,6 +132,10 @@ module nonlin_sparse_solve
             !! The right-hand side workspace
     contains
         procedure, public :: solve => sns_solve
+        procedure, public :: get_use_adaptive_forcing => sns_get_adaptive
+        procedure, public :: set_use_adaptive_forcing => sns_set_adaptive
+        procedure, public :: get_forcing_parameters => sns_get_forcing
+        procedure, public :: set_forcing_parameters => sns_set_forcing
         procedure, private :: allocate_workspace => sns_alloc_workspaces
     end type
 
@@ -135,17 +159,33 @@ contains
         integer, intent(out) :: flag
             !! Zero for success; nonzero for failure.
 
+        this%last_info = iterative_solver_info()
         call resize_int(this%ilu_upper_rows, size(b))
         this%jac_operator = csr_operator(a)
         call lu_factor(a, this%ilu_factors, this%ilu_upper_rows, &
             droptol = epsilon(1.0d0), flag = flag)
-        if (flag /= 0) return
+        if (flag /= 0) then
+            this%last_info%status = flag
+            return
+        end if
         this%ilu_operator = ilu_preconditioner( &
             this%ilu_factors, this%ilu_upper_rows)
         call gmres_solve(this%jac_operator, b, this%solution, &
             preconditioner = this%ilu_operator, tol = tol, &
-            im = min(size(b), 50), maxits = 200, flag = flag)
+            im = min(size(b), 50), maxits = 200, flag = flag, &
+            info = this%last_info)
         if (flag == 0) x = this%solution
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine sgs_get_last_solve_info(this, info)
+        !! Gets diagnostics for the most recent GMRES call. Before the first
+        !! solve, or if ILUT fails, no GMRES applications are reported.
+        class(sparse_gmres_solver), intent(in) :: this
+            !! The sparse GMRES solver.
+        type(iterative_solver_info), intent(out) :: info
+            !! Copy of the most recent linear-solve diagnostics.
+        info = this%last_info
     end subroutine
 
 ! ------------------------------------------------------------------------------
@@ -273,6 +313,64 @@ contains
 ! ******************************************************************************
 ! SPARSE_NEWTON_SOLVER
 ! ------------------------------------------------------------------------------
+    pure logical function sns_get_adaptive(this) result(enabled)
+        !! Gets whether adaptive forcing is enabled.
+        class(sparse_newton_solver), intent(in) :: this
+            !! The sparse Newton solver.
+        enabled = this%use_adaptive_forcing
+    end function
+
+! ------------------------------------------------------------------------------
+    subroutine sns_set_adaptive(this, enabled)
+        !! Enables or disables adaptive forcing. Disabled is the default.
+        class(sparse_newton_solver), intent(inout) :: this
+            !! The sparse Newton solver.
+        logical, intent(in) :: enabled
+            !! True to adapt the relative linear residual tolerance.
+        this%use_adaptive_forcing = enabled
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine sns_get_forcing(this, initial, minimum, maximum)
+        !! Gets the initial value and bounds for adaptive forcing.
+        class(sparse_newton_solver), intent(in) :: this
+            !! The sparse Newton solver.
+        real(real64), intent(out) :: initial
+            !! Initial relative linear tolerance.
+        real(real64), intent(out) :: minimum
+            !! Minimum relative linear tolerance.
+        real(real64), intent(out) :: maximum
+            !! Maximum relative linear tolerance.
+        initial = this%forcing_initial
+        minimum = this%forcing_min
+        maximum = this%forcing_max
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine sns_set_forcing(this, initial, minimum, maximum)
+        !! Sets adaptive forcing parameters. All must be finite and satisfy
+        !! 0 < MINIMUM <= INITIAL <= MAXIMUM < 1; invalid input stops execution
+        !! with NL_INVALID_INPUT_ERROR.
+        class(sparse_newton_solver), intent(inout) :: this
+            !! The sparse Newton solver.
+        real(real64), intent(in) :: initial
+            !! Initial relative linear tolerance.
+        real(real64), intent(in) :: minimum
+            !! Minimum relative linear tolerance.
+        real(real64), intent(in) :: maximum
+            !! Maximum relative linear tolerance.
+        if (.not.ieee_is_finite(initial) .or. &
+            .not.ieee_is_finite(minimum) .or. &
+            .not.ieee_is_finite(maximum)) error stop NL_INVALID_INPUT_ERROR
+        if (minimum <= 0.0d0 .or. minimum > initial .or. &
+            initial > maximum .or. maximum >= 1.0d0) &
+            error stop NL_INVALID_INPUT_ERROR
+        this%forcing_initial = initial
+        this%forcing_min = minimum
+        this%forcing_max = maximum
+    end subroutine
+
+! ------------------------------------------------------------------------------
     subroutine sns_solve(this, fcn, x, fvec, ib, args)
         !! Applies Newton's method in conjunction with a backtracking type
         !! line search to solve N equations of N unknowns.
@@ -281,6 +379,10 @@ contains
         !! residuals rather than terminating the program. As the merit function
         !! uses a sum of squares, finite residuals whose squared norm overflows
         !! are also reported as a failure.
+        !! With adaptive forcing enabled, a small step without residual
+        !! convergence is reported as failure, with NaN residuals and no
+        !! convergence flags. Fixed-tolerance mode retains its existing
+        !! convergence-on-step behavior.
         class(sparse_newton_solver), intent(inout) :: this
             !! The [[sparse_newton_solver]] object.
         class(vecfcn_helper), intent(inout) :: fcn
@@ -308,7 +410,8 @@ contains
         ! Local Variables
         logical :: xcnvrg, fcnvrg, check, cg
         integer :: i, k, nvar, neqn, neval, iter, njac, maxeval, flag, lflag, lsmax
-        real(real64) :: ftol, xtol, rtol, f, fold, test, rnorm, xnorm, fnorm, nan, slope
+        real(real64) :: ftol, xtol, rtol, forcing, f, fold, test, rnorm, &
+            xnorm, fnorm, nan, slope, previous_norm, current_norm, ratio
         class(line_search), allocatable :: ls
         type(iteration_behavior) :: lib
 
@@ -323,6 +426,8 @@ contains
         ftol = this%get_fcn_tolerance()
         xtol = this%get_var_tolerance()
         rtol = sqrt(epsilon(rtol))
+        forcing = rtol
+        if (this%use_adaptive_forcing) forcing = this%forcing_initial
         maxeval = this%get_max_fcn_evals()
         if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
         nan = ieee_value(nan, ieee_quiet_nan)
@@ -340,8 +445,21 @@ contains
 
         ! Input Checking
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
-        if (.not.fcn%get_use_sparse()) error stop NL_INVALID_OPERATION_ERROR
-        if (.not.fcn%is_sparse_jacobian_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
+        if (.not.fcn%get_use_sparse()) then
+            if ((fcn%has_jacobian_vector() .or. &
+                fcn%has_automatic_function()) .and. &
+                .not.fcn%is_sparse_jacobian_defined()) &
+                write(error_unit, '(a)') &
+                    "Sparse Newton requires a CSR Jacobian; use jfnk_solver " // &
+                    "for Jacobian-vector products."
+            error stop NL_INVALID_OPERATION_ERROR
+        end if
+        if (.not.fcn%is_sparse_jacobian_defined()) then
+            write(error_unit, '(a)') &
+                "Sparse Newton requires a CSR Jacobian; use jfnk_solver " // &
+                "for Jacobian-vector products."
+            error stop NL_UNDEFINED_FUNCTION_ERROR
+        end if
         if (nvar < 1 .or. nvar /= neqn) error stop NL_INVALID_INPUT_ERROR
         flag = 0
         if (size(x) /= nvar) error stop NL_ARRAY_SIZE_ERROR
@@ -364,7 +482,8 @@ contains
         do i = 1, neqn
             test = max(abs(fvec(i)), test)
         end do
-        if (test < ftol) then
+        if (test < ftol .or. &
+            (this%use_adaptive_forcing .and. test == 0.0d0)) then
             fcnvrg = .true.
         end if
 
@@ -403,6 +522,12 @@ contains
                 ! Solve the Newton system with the configured linear solver.
                 this%xold = x
                 fold = f
+                previous_norm = norm2(fvec)
+                if (.not.ieee_is_finite(previous_norm) .or. &
+                    previous_norm == 0.0d0) then
+                    flag = 1
+                    exit
+                end if
                 if (validate_csr_storage(this%jac) /= 0) then
                     flag = 1
                     exit
@@ -411,7 +536,7 @@ contains
                 if (.not.allocated(this%linear_solver)) &
                     call this%set_default_linear_solver()
                 call this%linear_solver%solve( &
-                    this%jac, this%rhs, this%dir, rtol, lflag)
+                    this%jac, this%rhs, this%dir, forcing, lflag)
                 if (lflag /= 0) then
                     flag = 1
                     exit
@@ -433,8 +558,8 @@ contains
                     flag = 1
                     exit
                 end if
-                rnorm = norm2(fvec + this%jdir) / norm2(fvec)
-                if (.not.ieee_is_finite(rnorm) .or. rnorm > rtol) then
+                rnorm = norm2(fvec + this%jdir) / previous_norm
+                if (.not.ieee_is_finite(rnorm) .or. rnorm > forcing) then
                     flag = 1
                     exit
                 end if
@@ -472,12 +597,33 @@ contains
                 ! Check for convergence
                 call test_convergence(x, this%xold, fvec, fvec, .false., xtol, &
                     ftol, rtol, check, xcnvrg, fcnvrg, cg, xnorm, fnorm)
+                if (this%use_adaptive_forcing .and. all(fvec == 0.0d0)) then
+                    check = .true.
+                    fcnvrg = .true.
+                    xcnvrg = .false.
+                end if
                 if (present(ib)) then
                     call ib%log_iteration(fnorm, xnorm, nan)
                 end if
                 if (check) then
-                    ! The solution has converged
+                    if (this%use_adaptive_forcing .and. .not.fcnvrg) then
+                        xcnvrg = .false.
+                        flag = 1
+                    end if
                     exit
+                end if
+
+                if (this%use_adaptive_forcing) then
+                    current_norm = norm2(fvec)
+                    ! A ratio of at least two always exceeds the upper bound.
+                    ! This comparison avoids overflow in the ratio or power.
+                    if (0.5d0 * current_norm >= previous_norm) then
+                        forcing = this%forcing_max
+                    else
+                        ratio = current_norm / previous_norm
+                        forcing = min(this%forcing_max, &
+                            max(this%forcing_min, 0.9d0 * ratio**1.5d0))
+                    end if
                 end if
 
                 ! Print status

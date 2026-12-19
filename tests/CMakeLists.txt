@@ -89,12 +89,37 @@ add_test(
 set_tests_properties(nonlin_least_squares_empty PROPERTIES TIMEOUT 30)
 add_executable(nonlin_test_sparse_solver nonlin_test_sparse_solver.f90)
 target_link_libraries(nonlin_test_sparse_solver nonlin)
+add_executable(nonlin_test_jfnk nonlin_test_jfnk.f90)
+target_link_libraries(nonlin_test_jfnk nonlin)
+foreach(case helper dense_precedence dense_threads dense_failure dense_newton dense_quasi
+    dense_least dense_constrained dense_continuation ad fd user preconditioner
+    budget product_failure preconditioner_failure reuse backtrack stagnation
+    ad_large sparse_both no_search root args args_ad)
+    add_test(
+        NAME nonlin_jfnk_${case}
+        WORKING_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
+        COMMAND $<TARGET_FILE:nonlin_test_jfnk> ${case}
+    )
+    set_tests_properties(nonlin_jfnk_${case} PROPERTIES TIMEOUT 30)
+endforeach()
+add_test(
+    NAME nonlin_jfnk_sparse_jvp_only
+    WORKING_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
+    COMMAND ${CMAKE_COMMAND}
+        "-DTEST_EXECUTABLE=$<TARGET_FILE:nonlin_test_jfnk>"
+        "-DTEST_ARGUMENT=sparse_jvp_only"
+        "-DEXPECTED_ERROR=107"
+        "-DEXPECTED_MESSAGE=use jfnk_solver"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_error_stop.cmake"
+)
+set_tests_properties(nonlin_jfnk_sparse_jvp_only PROPERTIES TIMEOUT 30)
 foreach(case root nonlinear no_line_search backtrack linear large_sparse reuse
     base_linear custom_solver custom_failure custom_inaccurate custom_nonfinite
     custom_accurate custom_over_tolerance optional_arguments scaled ill_conditioned
     large_residual zero_jacobian nonfinite_jacobian nonfinite_residual nonfinite_initial
     nonfinite_trial singular unallocated_jacobian wrong_jacobian_shape malformed_jacobian
-    max_evaluations backtrack_budget)
+    max_evaluations backtrack_budget adaptive adaptive_backtrack adaptive_no_search
+    adaptive_stagnation adaptive_zero_root adaptive_exact_step adaptive_reject)
     add_test(
         NAME nonlin_sparse_solver_${case}
         WORKING_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
@@ -103,7 +128,8 @@ foreach(case root nonlinear no_line_search backtrack linear large_sparse reuse
     set_tests_properties(nonlin_sparse_solver_${case} PROPERTIES TIMEOUT 30)
 endforeach()
 foreach(case_error missing_fcn:211 sparse_disabled:107 missing_jacobian:211
-    nonsquare:201 empty:201 bad_x:202 bad_f:202 bad_budget:201 bad_search_budget:201)
+    nonsquare:201 empty:201 bad_x:202 bad_f:202 bad_budget:201 bad_search_budget:201
+    adaptive_bad_min:201 adaptive_bad_initial:201 adaptive_bad_max:201 adaptive_nan:201)
     string(REPLACE ":" ";" case_parts "${case_error}")
     list(GET case_parts 0 case)
     list(GET case_parts 1 expected)
@@ -141,6 +167,14 @@ set_tests_properties(nonlin_jacobian_threads PROPERTIES
 )
 
 if (${BUILD_SHARED_LIBS} AND WIN32)
+    add_custom_command(
+        TARGET nonlin_test_jfnk
+        POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy
+        $<TARGET_RUNTIME_DLLS:nonlin_test_jfnk>
+        $<TARGET_FILE_DIR:nonlin_test_jfnk>
+        COMMAND_EXPAND_LISTS
+    )
     add_custom_command(
         TARGET nonlin_test_sparse_solver
         POST_BUILD

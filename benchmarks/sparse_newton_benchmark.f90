@@ -21,19 +21,24 @@
 module sparse_newton_benchmark_support
     !! Manufactured sparse problems and optional coarse timing instrumentation.
     use iso_fortran_env, only : real64
+    use autodiff, only : dual, operator(+), operator(-), operator(*), &
+        operator(**)
     use benchmark_clock, only : wall_seconds
-    use linalg, only : csr_matrix, create_empty_csr_matrix
+    use linalg, only : csr_matrix, create_empty_csr_matrix, &
+        iterative_solver_info
     use nonlin_sparse_solve, only : sparse_linear_solver, sparse_gmres_solver
     implicit none
     private
-    public :: residual, jacobian, timed_gmres_solver
-    public :: grid_size, grid_problem, profile_enabled
+    public :: residual, ad_residual, jacobian, timed_gmres_solver
+    public :: grid_size, grid_problem, transport_problem, profile_enabled
     public :: residual_seconds, jacobian_seconds
 
     integer :: grid_size
         !! Number of unknowns per dimension.
     logical :: grid_problem
         !! True for the two-dimensional five-point stencil.
+    logical :: transport_problem
+        !! True for the nonsymmetric convection-diffusion stencil.
     logical :: profile_enabled = .false.
         !! Whether callbacks collect timing data.
     real(real64) :: residual_seconds = 0.0d0
@@ -49,6 +54,10 @@ module sparse_newton_benchmark_support
             !! Accumulated time in the linear solver.
         integer :: calls = 0
             !! Number of calls to the linear solver.
+        integer :: matvecs = 0
+            !! Number of GMRES operator applications.
+        integer :: preconditioner_applications = 0
+            !! Number of GMRES preconditioner applications.
     contains
         procedure :: solve => timed_solve
     end type
@@ -64,16 +73,73 @@ contains
         class(*), intent(in), optional :: args
             !! Unused optional callback data.
         integer :: i, col
-        real(real64) :: start, diagonal
+        real(real64) :: start, diagonal, reaction, convection
 
         if (profile_enabled) start = wall_seconds()
         diagonal = 2.0d0
         if (grid_problem) diagonal = 4.0d0
+        reaction = 1.0d0
+        convection = 0.0d0
+        if (transport_problem) then
+            reaction = 0.01d0
+            convection = 5.0d0
+        end if
         do i = 1, size(x)
-            f(i) = diagonal * (x(i) - 1.0d0) + x(i)**3 - 1.0d0
+            if (transport_problem) then
+                f(i) = (diagonal + convection) * (x(i) - 1.0d0) + &
+                    reaction * (x(i)**3 - 1.0d0)
+            else
+                f(i) = diagonal * (x(i) - 1.0d0) + x(i)**3 - 1.0d0
+            end if
             if (grid_problem) then
                 col = mod(i - 1, grid_size) + 1
-                if (col > 1) f(i) = f(i) - (x(i-1) - 1.0d0)
+                if (col > 1) f(i) = f(i) - &
+                    (1.0d0 + convection) * (x(i-1) - 1.0d0)
+                if (col < grid_size) f(i) = f(i) - (x(i+1) - 1.0d0)
+                if (i > grid_size) f(i) = f(i) - (x(i-grid_size) - 1.0d0)
+                if (i <= size(x)-grid_size) &
+                    f(i) = f(i) - (x(i+grid_size) - 1.0d0)
+            else
+                if (i > 1) f(i) = f(i) - (x(i-1) - 1.0d0)
+                if (i < size(x)) f(i) = f(i) - (x(i+1) - 1.0d0)
+            end if
+        end do
+        if (profile_enabled) &
+            residual_seconds = residual_seconds + wall_seconds() - start
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine ad_residual(x, f, args)
+        !! Evaluates the same stencil with dual numbers for direct AD JVPs.
+        type(dual), intent(in), dimension(:) :: x
+            !! Dual-valued unknowns.
+        type(dual), intent(out), dimension(:) :: f
+            !! Dual-valued residuals.
+        class(*), intent(in), optional :: args
+            !! Unused optional callback data.
+        integer :: i, col
+        real(real64) :: start, diagonal, reaction, convection
+
+        if (profile_enabled) start = wall_seconds()
+        diagonal = 2.0d0
+        if (grid_problem) diagonal = 4.0d0
+        reaction = 1.0d0
+        convection = 0.0d0
+        if (transport_problem) then
+            reaction = 0.01d0
+            convection = 5.0d0
+        end if
+        do i = 1, size(x)
+            if (transport_problem) then
+                f(i) = (diagonal + convection) * (x(i) - 1.0d0) + &
+                    reaction * (x(i)**3 - 1.0d0)
+            else
+                f(i) = diagonal * (x(i) - 1.0d0) + x(i)**3 - 1.0d0
+            end if
+            if (grid_problem) then
+                col = mod(i - 1, grid_size) + 1
+                if (col > 1) f(i) = f(i) - &
+                    (1.0d0 + convection) * (x(i-1) - 1.0d0)
                 if (col < grid_size) f(i) = f(i) - (x(i+1) - 1.0d0)
                 if (i > grid_size) f(i) = f(i) - (x(i-grid_size) - 1.0d0)
                 if (i <= size(x)-grid_size) &
@@ -97,7 +163,7 @@ contains
         class(*), intent(in), optional :: args
             !! Unused optional callback data.
         integer :: i, k, col, n, nnz
-        real(real64) :: start, diagonal
+        real(real64) :: start, diagonal, reaction, convection
 
         if (profile_enabled) start = wall_seconds()
         n = size(x)
@@ -107,6 +173,12 @@ contains
             nnz = 5*n - 4*grid_size
             diagonal = 4.0d0
         end if
+        reaction = 1.0d0
+        convection = 0.0d0
+        if (transport_problem) then
+            reaction = 0.01d0
+            convection = 5.0d0
+        end if
         a = create_empty_csr_matrix(n, n, nnz)
         k = 1
         do i = 1, n
@@ -114,8 +186,8 @@ contains
             col = mod(i - 1, grid_size) + 1
             if (grid_problem .and. i > grid_size) &
                 call add_entry(i - grid_size, -1.0d0)
-            if (col > 1) call add_entry(i - 1, -1.0d0)
-            call add_entry(i, diagonal + 3.0d0*x(i)**2)
+            if (col > 1) call add_entry(i - 1, -1.0d0 - convection)
+            call add_entry(i, diagonal + convection + 3.0d0*reaction*x(i)**2)
             if (col < grid_size) call add_entry(i + 1, -1.0d0)
             if (grid_problem .and. i <= n-grid_size) &
                 call add_entry(i + grid_size, -1.0d0)
@@ -152,11 +224,16 @@ contains
         integer, intent(out) :: flag
             !! Zero on success, nonzero on failure.
         real(real64) :: start
+        type(iterative_solver_info) :: info
 
         start = wall_seconds()
         call this%inner%solve(a, b, x, tol, flag)
         this%seconds = this%seconds + wall_seconds() - start
         this%calls = this%calls + 1
+        call this%inner%get_last_solve_info(info)
+        this%matvecs = this%matvecs + info%matvecs
+        this%preconditioner_applications = &
+            this%preconditioner_applications + info%preconditioner_applications
     end subroutine
 end module
 
@@ -165,44 +242,55 @@ program sparse_newton_benchmark
     use iso_fortran_env, only : real64
     use ieee_arithmetic, only : ieee_is_finite
     use benchmark_clock, only : initialize_clock, wall_seconds, clock_resolution
-    use linalg, only : csr_matrix
+    use linalg, only : csr_matrix, iterative_solver_info
+    use autodiff, only : vector_function
     use nonlin_sparse_solve, only : sparse_newton_solver, sparse_linear_solver
+    use nonlin_jfnk, only : jfnk_solver
     use nonlin_multi_eqn_mult_var, only : vecfcn_helper, vecfcn, &
         sparsejacobianfcn
     use nonlin_types, only : iteration_behavior
-    use sparse_newton_benchmark_support, only : residual, jacobian, &
-        timed_gmres_solver, grid_size, grid_problem, profile_enabled, &
+    use sparse_newton_benchmark_support, only : residual, ad_residual, &
+        jacobian, timed_gmres_solver, grid_size, grid_problem, &
+        transport_problem, profile_enabled, &
         residual_seconds, jacobian_seconds
     implicit none
 
     integer :: n, repetitions, mode, stat, i, nnz
     integer :: total_iterations, total_fcn, total_jac, initial_calls
+    integer :: total_products, solve_products, solve_status
+    integer :: initial_matvecs, initial_preconditioner_applications
     real(real64) :: start, elapsed, total_time, max_error, max_residual
     real(real64) :: initial_linear_time, linear_seconds
     real(real64), allocatable, dimension(:) :: x, f, checked_f
-    character(len=80) :: arg, problem
+    character(len=80) :: arg, problem, forcing_mode, solver_mode
     type(sparse_newton_solver) :: solver
+    type(jfnk_solver) :: matrix_free_solver
+    type(iterative_solver_info) :: linear_info
     type(vecfcn_helper) :: equations
     type(iteration_behavior) :: info
     type(timed_gmres_solver) :: timed_solver
     class(sparse_linear_solver), allocatable :: stored
     procedure(vecfcn), pointer :: residual_ptr
+    procedure(vector_function), pointer :: ad_ptr
     procedure(sparsejacobianfcn), pointer :: jacobian_ptr
 
     problem = "grid"
     grid_size = 40
     repetitions = 5
     mode = 0
-    if (command_argument_count() > 4) error stop "Too many arguments"
+    forcing_mode = "fixed"
+    solver_mode = "sparse"
+    if (command_argument_count() > 6) error stop "Too many arguments"
     if (command_argument_count() >= 1) call get_command_argument(1, problem)
-    if (problem /= "line" .and. problem /= "grid") &
-        error stop "Problem must be line or grid"
+    if (problem /= "line" .and. problem /= "grid" .and. &
+        problem /= "transport") error stop "Invalid sparse benchmark problem"
     if (command_argument_count() >= 2) then
         call get_command_argument(2, arg)
         read(arg, *, iostat=stat) grid_size
         if (stat /= 0) error stop "Invalid problem size"
     end if
-    grid_problem = problem == "grid"
+    transport_problem = problem == "transport"
+    grid_problem = problem == "grid" .or. transport_problem
     if (grid_size < 4) error stop "Problem size must be at least 4"
     if (grid_problem .and. grid_size > 160) error stop "Grid size exceeds 160"
     if (.not.grid_problem .and. grid_size > 25600) &
@@ -220,6 +308,16 @@ program sparse_newton_benchmark
         if (stat /= 0) error stop "Invalid profile flag"
     end if
     if (mode /= 0 .and. mode /= 1) error stop "Profile flag must be 0 or 1"
+    if (command_argument_count() >= 5) &
+        call get_command_argument(5, forcing_mode)
+    if (forcing_mode /= "fixed" .and. forcing_mode /= "adaptive") &
+        error stop "Forcing mode must be fixed or adaptive"
+    if (command_argument_count() >= 6) &
+        call get_command_argument(6, solver_mode)
+    if (solver_mode /= "sparse" .and. solver_mode /= "jfnk-ad" .and. &
+        solver_mode /= "jfnk-fd") error stop "Invalid solver mode"
+    if (solver_mode /= "sparse" .and. forcing_mode /= "adaptive") &
+        error stop "JFNK requires adaptive forcing"
     call initialize_clock()
 
     n = grid_size
@@ -230,22 +328,36 @@ program sparse_newton_benchmark
     residual_ptr => residual
     jacobian_ptr => jacobian
     call equations%set_fcn(residual_ptr, n, n)
+    if (solver_mode == "jfnk-ad") then
+        ad_ptr => ad_residual
+        call equations%set_auto_fcn(ad_ptr, n, n)
+    end if
     call equations%set_sparse_jacobian(jacobian_ptr)
     call solver%set_fcn_tolerance(1.0d-8)
+    call solver%set_use_adaptive_forcing(forcing_mode == "adaptive")
+    call matrix_free_solver%set_fcn_tolerance(1.0d-8)
+    call matrix_free_solver%set_max_fcn_evals(20000)
+    call matrix_free_solver%set_krylov_parameters(50, 2000)
     call verify_jacobian()
     profile_enabled = mode == 1
-    if (profile_enabled) call solver%set_linear_solver(timed_solver)
+    if (profile_enabled .and. solver_mode == "sparse") &
+        call solver%set_linear_solver(timed_solver)
 
     ! Warm up the same solver instance and check its result.
     call run_solve(.false.)
     initial_calls = 0
+    initial_matvecs = 0
+    initial_preconditioner_applications = 0
     initial_linear_time = 0.0d0
-    if (profile_enabled) then
+    if (profile_enabled .and. solver_mode == "sparse") then
         call solver%get_linear_solver(stored)
         select type (stored)
         type is (timed_gmres_solver)
             initial_calls = stored%calls
             initial_linear_time = stored%seconds
+            initial_matvecs = stored%matvecs
+            initial_preconditioner_applications = &
+                stored%preconditioner_applications
         class default
             error stop "Unexpected linear solver"
         end select
@@ -257,6 +369,7 @@ program sparse_newton_benchmark
     total_iterations = 0
     total_fcn = 0
     total_jac = 0
+    total_products = 0
     max_error = 0.0d0
     max_residual = 0.0d0
     do i = 1, repetitions
@@ -265,6 +378,8 @@ program sparse_newton_benchmark
     if (total_time <= 0.0d0) error stop "Wall clock did not advance"
 
     print "(A,A)", "Problem: ", trim(problem)
+    print "(A,A)", "Solver mode: ", trim(solver_mode)
+    print "(A,A)", "Forcing mode: ", trim(forcing_mode)
     print "(A,I0)", "Size: ", grid_size
     print "(A,I0)", "Unknowns: ", n
     print "(A,I0)", "Jacobian nonzeros: ", nnz
@@ -274,10 +389,12 @@ program sparse_newton_benchmark
     print "(A,I0)", "Total iterations: ", total_iterations
     print "(A,I0)", "Total residual evaluations: ", total_fcn
     print "(A,I0)", "Total Jacobian evaluations: ", total_jac
+    if (solver_mode /= "sparse") &
+        print "(A,I0)", "Total JVP applications: ", total_products
     print "(A,ES12.4)", "Maximum solution error: ", max_error
     print "(A,ES12.4)", "Maximum checked residual: ", max_residual
     print "(A,I0)", "Profiling enabled: ", mode
-    if (profile_enabled) then
+    if (profile_enabled .and. solver_mode == "sparse") then
         call solver%get_linear_solver(stored)
         select type (stored)
         type is (timed_gmres_solver)
@@ -286,11 +403,18 @@ program sparse_newton_benchmark
                 error stop "Unexpected linear solve count"
             print "(A,I0)", "Linear solves: ", stored%calls - initial_calls
             print "(A,F0.9)", "Linear solve seconds: ", linear_seconds
+            print "(A,I0)", "GMRES operator applications: ", &
+                stored%matvecs - initial_matvecs
+            print "(A,I0)", "GMRES preconditioner applications: ", &
+                stored%preconditioner_applications - &
+                initial_preconditioner_applications
         class default
             error stop "Unexpected linear solver"
         end select
         print "(A,F0.9)", "Residual callback seconds: ", residual_seconds
         print "(A,F0.9)", "Jacobian callback seconds: ", jacobian_seconds
+    else if (profile_enabled) then
+        print "(A,F0.9)", "Residual callback seconds: ", residual_seconds
     end if
 
 contains
@@ -301,7 +425,8 @@ contains
         real(real64), parameter :: step = 1.0d-6
         real(real64), allocatable, dimension(:) :: v, plus, minus, product
         type(csr_matrix) :: a
-        integer :: row, entry
+        integer :: row, entry, product_flag
+        real(real64) :: product_tolerance
 
         allocate(v(n), plus(n), minus(n), product(n))
         do row = 1, n
@@ -322,6 +447,18 @@ contains
         end do
         if (maxval(abs(product - (plus-minus)/(2.0d0*step))) > 5.0d-8) &
             error stop "Jacobian directional difference check failed"
+        if (solver_mode /= "sparse") then
+            call residual(x, checked_f)
+            call equations%jacobian_vector(x, v, checked_f, plus, product_flag)
+            if (product_flag /= 0) error stop "JVP check failed"
+            product_tolerance = 1.0d-5
+            if (solver_mode == "jfnk-ad") product_tolerance = 1.0d-11
+            if (maxval(abs(product - plus)) > product_tolerance) &
+                error stop "JVP differs from analytic Jacobian product"
+            call equations%fcn(x, plus)
+            if (maxval(abs(plus - checked_f)) > 1.0d-12) &
+                error stop "AD and real residual callbacks differ"
+        end if
     end subroutine
 
 ! ------------------------------------------------------------------------------
@@ -333,7 +470,11 @@ contains
 
         x = 0.5d0
         start = wall_seconds()
-        call solver%solve(equations, x, f, info)
+        if (solver_mode == "sparse") then
+            call solver%solve(equations, x, f, info)
+        else
+            call matrix_free_solver%solve(equations, x, f, info)
+        end if
         elapsed = wall_seconds() - start
         if (.not.ieee_is_finite(elapsed) .or. elapsed < 0.0d0) &
             error stop "Invalid elapsed time"
@@ -357,6 +498,13 @@ contains
             total_iterations = total_iterations + info%iter_count
             total_fcn = total_fcn + info%fcn_count
             total_jac = total_jac + info%jacobian_count
+            if (solver_mode /= "sparse") then
+                call matrix_free_solver%get_last_solve_info( &
+                    linear_info, solve_products, solve_status)
+                if (solve_status /= 0) &
+                    error stop "JFNK status indicates failure"
+                total_products = total_products + solve_products
+            end if
             max_error = max(max_error, maxval(abs(x - 1.0d0)))
             max_residual = max(max_residual, maxval(abs(checked_f)))
         end if

@@ -1,6 +1,7 @@
 # Benchmarks
 
 The benchmarks are optional standalone programs. They cover sparse Newton,
+Jacobian-free Newton--Krylov (JFNK),
 dense Newton and quasi-Newton, unconstrained and constrained least squares,
 and fixed-parameter and pseudo-arclength continuation. Results are
 exploratory, not general rankings of compilers or algorithms.
@@ -33,9 +34,12 @@ CMake can fetch dependencies; alternatively, specify the same local source
 checkouts with `FETCHCONTENT_SOURCE_DIR_LINALG`,
 `FETCHCONTENT_SOURCE_DIR_AUTODIFF`, and `FETCHCONTENT_SOURCE_DIR_ARPACK`.
 
-The executable accepts `[line|grid [size [repetitions [profile]]]]`, defaulting
-to `grid 40 5 0`. The line size is 4--25600; the grid size is 4--160 per
-dimension. Repetitions are 1--10000. `profile` is 0 or 1. For example:
+The sparse executable accepts
+`[line|grid|transport [size [repetitions [profile [fixed|adaptive [sparse|jfnk-ad|jfnk-fd]]]]]]`,
+defaulting to `grid 40 5 0 fixed sparse`. JFNK requires `adaptive` and
+selects either AD or finite-difference products. The line size is 4--25600; the grid
+and transport sizes are 4--160 per dimension. Repetitions are 1--10000.
+`profile` is 0 or 1. For example:
 
 ```powershell
 $env:OMP_NUM_THREADS = "1"
@@ -50,13 +54,19 @@ $bin = ".\build\gfortran-benchmark\benchmarks\sparse_newton_benchmark.exe"
 & $bin grid 40 5 0
 & $bin grid 80 5 0
 & $bin grid 80 10 1
+& $bin grid 80 5 0 adaptive
+& $bin transport 80 5 0 adaptive
+& $bin grid 80 5 0 adaptive jfnk-ad
+& $bin transport 80 5 0 adaptive jfnk-fd
 ```
 
-Substitute `ifx-benchmark` for the IFX build. The last command adds coarse
+Substitute `ifx-benchmark` for the IFX build. Profile mode adds coarse
 wall-time instrumentation around the residual callback, Jacobian callback,
-and linear solver. It delegates to the same GMRES implementation but adds
-timer and wrapper overhead; use profile mode to identify broad cost centers,
-not for the compiler timing comparison.
+and linear solver, and counts GMRES operator and preconditioner applications.
+It delegates to the same GMRES implementation but adds timer and wrapper
+overhead; use profile mode to identify broad cost centers, not for the
+compiler timing comparison.
+For JFNK it instead reports residual callback time and JVP application counts.
 
 When both `BUILD_TESTING` and `BUILD_NONLIN_BENCHMARKS` are enabled, run the
 benchmark smoke tests with:
@@ -75,16 +85,23 @@ F_i = d * (x_i - 1) - sum(x_j - 1 over interior neighbors j)
 ```
 
 `line` uses a tridiagonal stencil with `d=2`; `grid` uses a five-point
-stencil with `d=4` and `size**2` unknowns. Boundary neighbors are fixed at
-one. The initial guess is `0.5`; the user callback assembles the analytical
-CSR Jacobian on each iteration. The solver uses the default line search,
-function tolerance `1e-8`, and default GMRES tolerance `sqrt(epsilon(1.0d0))`
-and ILUT settings. This is a regular, diagonally dominated model, not a
-coverage claim for arbitrary sparse systems.
+stencil with `d=4` and `size**2` unknowns. `transport` uses the same
+two-dimensional grid, replaces the cubic term with `0.01 * (x_i**3 - 1)`,
+and adds `5 * ((x_i - 1) - (x_left - 1))`. The upwind transport term
+produces a nonsymmetric Jacobian. Boundary neighbors are fixed at one.
+The initial guess is `0.5`; the callback assembles the analytic CSR
+Jacobian on every iteration. The solver uses the default line search,
+function tolerance `1e-8`, and default ILUT settings. Fixed forcing uses
+linear tolerance `sqrt(epsilon(1.0d0))`; adaptive forcing uses the default
+initial value `0.1`, bounds `sqrt(epsilon(1.0d0))` and `0.9`, and the
+accepted-residual update documented in the library README. These models
+are not a coverage claim for arbitrary sparse systems.
 
 Before timing, the program checks the analytical Jacobian against a centered
 directional finite difference at the starting point and performs one warm-up
-solve. It then resets the initial guess and reuses the same solver for every
+solve. JFNK additionally checks its selected product against that Jacobian
+and checks its residual callback against the real-valued residual. It then
+resets the initial guess and reuses the same solver for every
 measured solve. Each solve is timed separately, including iteration, Jacobian
 assembly, factorization, line search and iteration-statistics initialization.
 Resetting the guess, solution validation and output are outside the timed
@@ -97,77 +114,141 @@ OpenMP wall clock. Run multiple independent processes in interleaved compiler
 order; do not time compilers concurrently. Record dependencies, optimization
 flags, thread settings, iteration counts and accuracy alongside timings.
 
-## Sparse Newton compiler comparison
+## Sparse Newton forcing and compiler comparison
 
-Measured on Windows 10 22H2, Intel Core i7-4790K (four cores,
-eight logical processors). NONLIN was revision `6fc1844` plus this benchmark
-harness; LINALG was `1b2417da`, autodiff `95ad1a7`, and ARPACK `315a4ac`.
-GNU Fortran 15.2.0 and Intel IFX 2026.2.1 used Ninja, static
-`RelWithDebInfo` builds, IPO disabled, and the same Intel oneMKL 2026.0.2
-`mkl_rt`. Fortran flags included `-O2 -g` for GNU and `/O2 /debug:full` for
-IFX. The builds used their respective OpenMP runtimes; one OpenMP and one
-sequential MKL thread were selected as above.
+Measured on Windows 10 22H2, Intel Core i7-4790K (four cores, eight logical
+processors), NONLIN `a2f7471` plus adaptive-forcing and benchmark changes,
+LINALG `1b2417da`, autodiff `95ad1a7`, and ARPACK `315a4ac`. GNU Fortran
+15.2.0 and Intel IFX 2026.2.1 used Ninja, static `RelWithDebInfo` builds,
+IPO disabled, and Intel oneMKL 2026.0.2 `mkl_rt`. Flags included `-O2 -g`
+for GNU and `/O2 /debug:full` for IFX. One OpenMP and one sequential MKL
+thread were selected. Compiler runtimes and allocator behavior differ.
 
-Each entry is the median of three independent process runs, ordered GNU/IFX,
-IFX/GNU, GNU/IFX. Each process averaged five timed solves after one warm-up.
-The reported clock resolution was `1e-7` seconds for both compilers. Ranges
-are the minimum and maximum of those three process means.
+Each entry is the median of three independent process means, each averaging
+five timed solves after a warm-up. Compiler and forcing variants were run
+in forward, reverse, and forward order, without overlapping benchmark
+processes. Times are milliseconds per solve; parentheses show the minimum
+and maximum process means. Shared-machine noise is substantial.
 
-| Problem | Unknowns | Jacobian nonzeros | GNU median ms (range) | IFX median ms (range) | Max solution error | Max checked residual |
-|---|---:|---:|---:|---:|---:|---:|
-| Line, 6400 | 6400 | 19198 | 12.794 (12.734--12.850) | 18.298 (18.101--18.937) | 6.212e-12 | 2.048e-11 |
-| Grid, 40 x 40 | 1600 | 7840 | 29.237 (27.908--30.513) | 45.202 (33.383--46.737) | 6.257e-13 | 2.414e-12 |
-| Grid, 80 x 80 | 6400 | 31680 | 127.601 (114.918--127.632) | 141.340 (140.815--142.554) | 2.316e-12 | 8.025e-12 |
+| Problem | Unknowns | GNU fixed | GNU adaptive | IFX fixed | IFX adaptive |
+|---|---:|---:|---:|---:|---:|
+| Line, 6400 | 6400 | 15.485 (14.437--28.526) | 15.096 (13.295--16.914) | 19.603 (19.550--19.872) | 19.627 (18.778--20.154) |
+| Grid, 40 x 40 | 1600 | 29.208 (27.024--29.604) | 27.153 (26.801--28.787) | 34.477 (33.975--47.392) | 32.951 (32.809--33.056) |
+| Grid, 80 x 80 | 6400 | 112.479 (111.207--188.759) | 110.439 (108.478--116.657) | 146.954 (144.846--153.217) | 139.169 (137.670--140.009) |
+| Transport, 80 x 80 | 6400 | 78.170 (78.115--85.050) | 81.717 (73.233--86.246) | 103.361 (101.571--152.159) | 105.708 (93.480--136.160) |
 
-Both compilers performed six nonlinear iterations, nine residual evaluations,
-and six Jacobian evaluations per solve for all three workloads. The IFX
-40-by-40 range in particular is noisy. These results do not isolate compiler
-code generation from allocator, runtime or library effects.
+Across all timing runs, the maximum solution error was `2.993e-9` and the
+maximum checked residual `1.308e-9`; both occurred in adaptive transport.
+Line and grid cases used six nonlinear iterations, nine residual
+evaluations, and six Jacobians per solve in both modes and compilers.
+Transport used four iterations, five residual evaluations, and four
+Jacobians. All timed solves met the same root-accuracy checks.
 
 ## Sparse Newton profile observations
 
-One separate instrumented process per compiler ran `grid 80 10 1`. The
-timings below are summed over the ten measured solves; they exclude warm-up
-and validation. Linear time includes **both** ILUT preparation and GMRES,
-not just factorization. Callback time includes only the benchmark callbacks.
-The remaining time includes nonlinear iteration, validation internal to the
-solver, line search, and instrumentation overhead.
+Separate instrumented processes ran ten checked solves per entry. Counts
+below are per solve and were identical for both compilers. Operator counts
+include GMRES initial/restart and final true-residual products; they are not
+Krylov iteration counts. Each nonlinear iteration rebuilds ILUT in both
+modes.
 
-| Compiler | Total wall s | Linear solve s | Residual callback s | Jacobian callback s |
-|---|---:|---:|---:|---:|
-| GNU | 1.2940 | 1.2618 (97.5%) | 0.0029 | 0.0102 |
-| IFX | 1.4990 | 1.4392 (96.0%) | 0.0022 | 0.0205 |
+| Problem | Fixed operator / preconditioner calls | Adaptive operator / preconditioner calls |
+|---|---:|---:|
+| Line, 6400 | 18 / 6 | 18 / 6 |
+| Grid, 40 x 40 | 34 / 22 | 19 / 7 |
+| Grid, 80 x 80 | 34 / 22 | 19 / 7 |
+| Transport, 80 x 80 | 54 / 46 | 31 / 23 |
 
-Intel VTune 2026.7 user-mode software sampling, separately run with
-`grid 80 40 0`, gave the following largest self-CPU-time samples. Sampling
-includes process initialization, the Jacobian check and the warm-up solve;
-percentages are of sampled process CPU time, not the timed interval above.
-VTune did not have all Windows system symbols or hardware sampling
-permissions. Short samples and missing/inlined symbols limit attribution.
+For `grid 80`, the instrumented ten-solve linear times, including both
+ILUT preparation and GMRES, were GNU 1.247 s fixed / 1.239 s adaptive
+and IFX 1.428 s fixed / 1.347 s adaptive. Instrumentation and noise mean
+these times should not be substituted for the timing table.
 
-| Compiler | Sampled process CPU | Selected functions: self CPU time |
-|---|---:|---|
-| GNU | 4.921 s | `malloc_base` 1.247 s (25.3%); `free_base` 0.860 s (17.5%); LINALG `sift_down` 0.951 s (19.3%); `ilut_factor_arrays` 0.416 s (8.4%) |
-| IFX | 6.252 s | `for_allocate_handle` 1.153 s (18.4%); `for_deallocate_handle` 1.046 s (16.7%); LINALG `sift_down` 0.798 s (12.8%); `ilut_factor_arrays` 0.688 s (11.0%) |
+VTune 2026.7 software-sampling call graphs of 30 `grid 80` solves per
+process attributed the following inclusive sampled CPU seconds to the
+CSR ILUT factorization routine and to GMRES. ILUT preconditioner-operator
+construction outside the factorization is not included in the first
+column. Times include initialization, the warm-up and result checks.
 
-The first avenues to investigate are allocation call stacks and ILUT setup,
-including its heap/selection work in LINALG. Allocation samples alone do not
-identify their callers. Preconditioner reuse or different drop tolerances
-could change convergence and numerical behavior, so any such experiment needs
-separate accuracy and iteration-count checks rather than assuming a speedup.
-No optimization was applied in this baseline.
+| Compiler and forcing | Process CPU | CSR ILUT factorization | GMRES |
+|---|---:|---:|---:|
+| GNU fixed | 5.015 | 4.522 | 0.246 |
+| GNU adaptive | 3.555 | 3.114 | 0.103 |
+| IFX fixed | 5.045 | 3.989 | 0.246 |
+| IFX adaptive | 4.805 | 4.206 | 0.123 |
 
-To collect a comparable VTune profile in an initialized environment:
+For GNU `transport 80`, the same profiling method sampled 2.548 / 3.153 s
+process CPU, 1.933 / 2.792 s in CSR ILUT factorization, and 0.476 / 0.239 s
+in GMRES for fixed / adaptive forcing respectively.
+
+These are separate sampled processes, not paired wall-time measurements;
+missing symbols, inlining, unavailable hardware counters and shared-machine
+noise limit attribution. Despite fewer Krylov products, repeated ILUT setup
+still dominates these profiles. Preconditioner reuse, allocation behavior,
+and ILUT drop settings warrant investigation, but can change convergence
+and numerical behavior.
+
+For a comparable profile, use a fresh result directory:
 
 ```powershell
 vtune -collect hotspots -knob sampling-mode=sw `
   -knob enable-stack-collection=true -result-dir build\vtune-my-run -- `
-  .\build\gfortran-benchmark\benchmarks\sparse_newton_benchmark.exe grid 80 40 0
-vtune -report hotspots -result-dir build\vtune-my-run -group-by function
+  .\build\gfortran-benchmark\benchmarks\sparse_newton_benchmark.exe `
+  grid 80 30 0 adaptive
+vtune -report gprof-cc -result-dir build\vtune-my-run
 ```
 
-Use a new result directory for each collection. VTune is optional; the
-instrumented benchmark mode does not require it.
+## JFNK comparison
+
+These are separate runs on the same machine and toolchains described above,
+with the current JFNK and benchmark changes. Each entry is the median of
+three process means, each averaging five checked solves after a warm-up;
+parentheses show the minimum and maximum means. Variants ran sequentially
+in forward, reverse, and forward order. Times are milliseconds per solve;
+shared-machine noise remains significant.
+
+Sparse Newton uses its adaptive forcing and rebuilds ILUT each iteration.
+JFNK uses adaptive forcing with bounds `1e-5` and `0.9`, unpreconditioned
+GMRES with restart 50 and a 2000-product budget, and a 20000-evaluation
+nonlinear budget. Thus the comparison includes different preconditioning
+and forcing bounds; it does not isolate Jacobian assembly or establish a
+general ranking. The GMRES final check and nonlinear slope check are
+additional products outside the backend GMRES budget.
+
+| Problem | Compiler | Sparse adaptive | JFNK AD | JFNK FD |
+|---|---|---:|---:|---:|
+| Line 6400 | GNU | 13.115 (12.984--13.602) | 22.887 (22.347--32.304) | 8.516 (7.894--9.116) |
+| Line 6400 | IFX | 18.561 (18.420--19.035) | 25.930 (25.822--25.995) | 12.120 (11.440--12.161) |
+| Grid 40 x 40 | GNU | 29.663 (27.642--34.710) | 9.943 (9.776--16.531) | 2.908 (2.857--3.478) |
+| Grid 40 x 40 | IFX | 32.689 (32.178--40.472) | 9.501 (9.460--9.737) | 3.673 (3.564--4.009) |
+| Grid 80 x 80 | GNU | 128.125 (124.776--129.609) | 31.728 (31.455--32.759) | 9.829 (9.491--11.277) |
+| Grid 80 x 80 | IFX | 143.100 (136.442--157.521) | 31.271 (30.401--35.678) | 12.754 (12.575--14.117) |
+| Transport 80 x 80 | GNU | 78.494 (73.811--80.902) | 462.433 (462.284--465.501) | 178.666 (176.273--182.766) |
+| Transport 80 x 80 | IFX | 91.587 (91.145--106.128) | 419.992 (411.937--442.184) | 212.668 (193.333--216.414) |
+
+Per solve, the JFNK nonlinear iterations / residual evaluations / JVP
+applications were:
+
+| Problem | AD, both compilers | FD, GNU | FD, IFX |
+|---|---:|---:|---:|
+| Line 6400 | 7 / 51 / 41 | 7 / 51 / 41 | 7 / 51 / 41 |
+| Grid 40 x 40 | 7 / 60 / 51 | 7 / 60 / 51 | 7 / 60 / 51 |
+| Grid 80 x 80 | 6 / 50 / 41 | 6 / 50 / 41 | 6 / 50 / 41 |
+| Transport 80 x 80 | 5 / 572 / 566 | 5 / 582 / 576 | 5 / 590 / 584 |
+
+Evaluation counts include the AD or FD function calls inside JVPs. Product
+counts include zero-vector, GMRES residual-check and nonlinear slope-check
+applications; they are not Krylov iteration counts. In these runs sparse
+Newton used six iterations and nine residual evaluations per line/grid
+solve, and four and five respectively for transport. The maximum solution
+error and checked residual across all variants were `2.993e-9` and
+`1.308e-9`, both from sparse transport. All runs met the same independent
+root checks.
+
+For these inexpensive stencil callbacks FD products were faster than AD,
+but FD remains approximate and may fail at tighter tolerances. The
+unpreconditioned transport case needed many more products than the grids;
+an effective JFNK preconditioner could change that result.
 
 ## Dense nonlinear and least-squares benchmarks
 
