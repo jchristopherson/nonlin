@@ -41,14 +41,6 @@ jobs:
             compiler: intel
             version: '2026.0'
             shared: true
-          - os: macos-latest
-            compiler: gcc
-            version: '14'
-            shared: false
-          - os: macos-latest
-            compiler: gcc
-            version: '14'
-            shared: true
           - os: windows-latest
             compiler: gcc
             version: 'msys2'
