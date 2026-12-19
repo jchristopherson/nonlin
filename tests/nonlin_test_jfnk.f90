@@ -235,10 +235,12 @@ program nonlin_test_jfnk
             call require(ib%converge_on_fcn .and. jac_calls > 0 .and. &
                 product_calls == 0, "sparse solver did not prefer CSR")
         end block
-    case ("ad", "fd", "user", "preconditioner", "budget", "product_failure", &
+    case ("ad", "fd", "user", "preconditioner", "budget", "budget_ad", &
+        "budget_fd", "product_failure", &
         "preconditioner_failure", "reuse", "backtrack", "stagnation", &
         "no_search", "root", "args", "args_ad")
-        if (test_name /= "fd") call fcn%set_auto_fcn(ad_ptr, 2, 2)
+        if (test_name /= "fd" .and. test_name /= "budget_fd") &
+            call fcn%set_auto_fcn(ad_ptr, 2, 2)
         if (test_name == "user" .or. test_name == "product_failure" .or. &
             test_name == "args") &
             call fcn%set_jacobian_vector(product_ptr)
@@ -247,6 +249,8 @@ program nonlin_test_jfnk
             test_name == "args") &
             call solver%set_preconditioner(preconditioner)
         if (test_name == "budget") call solver%set_max_fcn_evals(2)
+        if (test_name == "budget_ad" .or. test_name == "budget_fd") &
+            call solver%set_max_fcn_evals(4)
         if (test_name == "product_failure") fail_product = .true.
         if (test_name == "preconditioner_failure") fail_prepare = .true.
         if (test_name == "backtrack") x = 0.1d0
@@ -260,13 +264,18 @@ program nonlin_test_jfnk
             call solver%solve(fcn, x, f, ib)
         end if
         call solver%get_last_solve_info(info, products, status)
-        if (test_name == "budget" .or. test_name == "product_failure" .or. &
+        if (test_name == "budget" .or. test_name == "budget_ad" .or. &
+            test_name == "budget_fd" .or. test_name == "product_failure" .or. &
             test_name == "preconditioner_failure" .or. &
             test_name == "stagnation") then
             call require(all(ieee_is_nan(f)) .and. .not.ib%converge_on_fcn &
                 .and. status /= 0, "failure was not reported")
             if (test_name == "budget") call require(ib%fcn_count <= 2, &
                 "function budget exceeded")
+            if (test_name == "budget_ad" .or. test_name == "budget_fd") then
+                call require(ib%fcn_count == real_calls + ad_calls .and. &
+                    ib%fcn_count == 4, "JVP function budget exceeded")
+            end if
         else
             call require(ib%converge_on_fcn .and. status == 0, &
                 "JFNK did not converge")

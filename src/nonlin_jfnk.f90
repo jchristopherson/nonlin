@@ -324,7 +324,6 @@ contains
             !! Optional iteration statistics.
         class(*), optional, target, intent(in) :: args
             !! Optional context accessible to callbacks during this call.
-        type(jvp_context), allocatable, target :: context
         type(jvp_operator), target :: op
         type(iteration_behavior) :: lib
         class(line_search), allocatable :: ls
@@ -339,17 +338,16 @@ contains
         if (n < 1 .or. fcn%get_equation_count() /= n) &
             error stop NL_INVALID_INPUT_ERROR
         if (size(x) /= n .or. size(fvec) /= n) error stop NL_ARRAY_SIZE_ERROR
-        allocate(context)
-        context%budget = this%get_max_fcn_evals()
-        if (context%budget < 1) error stop NL_INVALID_INPUT_ERROR
-        if (present(ib)) call ib%initialize(context%budget)
+        allocate(op%context)
+        op%context%budget = this%get_max_fcn_evals()
+        if (op%context%budget < 1) error stop NL_INVALID_INPUT_ERROR
+        if (present(ib)) call ib%initialize(op%context%budget)
         this%last_info = iterative_solver_info()
         this%product_count = 0
         this%failure_status = 0
-        context%fcn => fcn
-        if (present(args)) context%args => args
-        op%context => context
-        allocate(jdir(n), xold(n))
+        op%context%fcn => fcn
+        if (present(args)) op%context%args => args
+        allocate(jdir(n), xold(n), op%context%x(n), op%context%f(n))
         nan = ieee_value(0.0d0, ieee_quiet_nan)
         ftol = this%get_fcn_tolerance()
         xtol = this%get_var_tolerance()
@@ -368,7 +366,7 @@ contains
 
         solve_block : block
             call fcn%fcn(x, fvec, args)
-            context%evaluations = 1
+            op%context%evaluations = 1
             if (.not.all(ieee_is_finite(x)) .or. &
                 .not.all(ieee_is_finite(fvec))) then
                 flag = NL_INVALID_OPERATION_ERROR
@@ -381,13 +379,13 @@ contains
             end if
             fcnvrg = maxval(abs(fvec)) < ftol .or. all(fvec == 0.0d0)
             do while (.not.fcnvrg)
-                if (context%evaluations >= context%budget) then
+                if (op%context%evaluations >= op%context%budget) then
                     flag = NL_CONVERGENCE_ERROR
                     exit
                 end if
                 iter = iter + 1
-                context%x = x
-                context%f = fvec
+                op%context%x = x
+                op%context%f = fvec
                 xold = x
                 old_merit = merit
                 previous_norm = norm2(fvec)
@@ -416,18 +414,18 @@ contains
                         maxits = this%max_products, flag = flag, &
                         info = this%last_info)
                 end if
-                if (context%status /= 0) flag = context%status
+                if (op%context%status /= 0) flag = op%context%status
                 if (flag /= 0) exit
                 call op%apply(direction, jdir)
-                if (context%status /= 0) then
-                    flag = context%status
+                if (op%context%status /= 0) then
+                    flag = op%context%status
                     exit
                 end if
                 if (norm2(fvec + jdir) / previous_norm > forcing) then
                     flag = NL_CONVERGENCE_ERROR
                     exit
                 end if
-                if (context%evaluations >= context%budget) then
+                if (op%context%evaluations >= op%context%budget) then
                     flag = NL_CONVERGENCE_ERROR
                     exit
                 end if
@@ -438,7 +436,7 @@ contains
                         exit
                     end if
                     call ls%set_max_fcn_evals( &
-                        min(lsmax, context%budget - context%evaluations))
+                        min(lsmax, op%context%budget - op%context%evaluations))
                     call ls%search_directional( &
                         fcn, &
                         xold, &
@@ -451,11 +449,11 @@ contains
                         ib = lib, &
                         args = args &
                     )
-                    context%evaluations = context%evaluations + lib%fcn_count
+                    op%context%evaluations = op%context%evaluations + lib%fcn_count
                 else
                     x = x + direction
                     call fcn%fcn(x, fvec, args)
-                    context%evaluations = context%evaluations + 1
+                    op%context%evaluations = op%context%evaluations + 1
                     merit = 0.5d0 * dot_product(fvec, fvec)
                 end if
                 if (.not.all(ieee_is_finite(x)) .or. &
@@ -478,7 +476,7 @@ contains
                 end if
                 if (this%get_print_status()) then
                     call print_status( &
-                        iter, context%evaluations, 0, xnorm, fnorm)
+                        iter, op%context%evaluations, 0, xnorm, fnorm)
                 end if
                 current_norm = norm2(fvec)
                 if (0.5d0 * current_norm >= previous_norm) then
@@ -495,16 +493,17 @@ contains
             fcnvrg = .false.
             xcnvrg = .false.
         end if
-        this%product_count = context%products
+        this%product_count = op%context%products
         this%failure_status = flag
         if (present(ib)) then
             ib%iter_count = iter
-            ib%fcn_count = context%evaluations
+            ib%fcn_count = op%context%evaluations
             ib%jacobian_count = 0
             ib%gradient_count = 0
             ib%converge_on_fcn = fcnvrg
             ib%converge_on_chng = xcnvrg
             ib%converge_on_zero_diff = .false.
         end if
+        deallocate(op%context)
     end subroutine
 end module
