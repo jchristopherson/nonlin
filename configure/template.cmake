@@ -2,7 +2,7 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(OpenMP COMPONENTS Fortran)
-find_dependency(linalg 4.0 QUIET)
+find_dependency(linalg 4.1 QUIET)
 find_dependency(autodiff 1.1 QUIET)
 
 

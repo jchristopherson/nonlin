@@ -24,6 +24,7 @@
 
 module nonlin_test_optimize
     use iso_fortran_env
+    use ieee_arithmetic, only : ieee_is_finite
     use nonlin
     use autodiff, only : dual, scalar_function, operator(+), operator(-), &
         operator(*), operator(**)
@@ -36,8 +37,13 @@ module nonlin_test_optimize
     public :: test_bfgs_1
     public :: test_bfgs_2
     public :: test_bfgs_3
+    public :: test_bfgs_coupled
+    public :: test_bfgs_trajectory
     public :: test_nelder_mead_ad
     public :: test_bfgs_ad
+
+    integer :: bfgs_trace_count = 0
+    real(real64) :: bfgs_trace(2,5)
 
 contains
 ! ******************************************************************************
@@ -81,6 +87,79 @@ contains
         type(dual) :: f
         f = 1.0d2 * (x(2) - x(1)**2)**2 + (x(1) - 1.0d0)**2
     end function
+
+! ------------------------------------------------------------------------------
+    function coupled_objective(x, args) result(f)
+        !! Evaluates a scaled coupled convex objective with minimum at x=1.
+        real(real64), intent(in), dimension(:) :: x
+            !! Optimization variables.
+        class(*), intent(in), optional :: args
+            !! Real-valued positive objective scale.
+        real(real64) :: f
+            !! Objective value.
+        real(real64) :: d, total, scale, weight
+        integer :: i, n
+
+        select type (args)
+        type is (real(real64))
+            scale = args
+        class default
+            error stop "Missing objective scale"
+        end select
+        n = size(x)
+        total = 0.0d0
+        f = 0.0d0
+        do i = 1, n
+            d = x(i) - 1.0d0
+            weight = 0.1d0 + 0.9d0 * real(i, real64) / real(n, real64)
+            f = f + 0.5d0 * weight * d*d + 0.01d0 * d**4
+            total = total + d
+        end do
+        f = scale * (f + 0.025d0 * total**2 / real(n, real64))
+    end function
+
+! ------------------------------------------------------------------------------
+    subroutine coupled_gradient(x, g, args)
+        !! Evaluates the analytic gradient of the coupled objective.
+        real(real64), intent(in), dimension(:) :: x
+            !! Optimization variables.
+        real(real64), intent(out), dimension(:) :: g
+            !! Gradient at x.
+        class(*), intent(in), optional :: args
+            !! Real-valued positive objective scale.
+        real(real64) :: d, common, scale, weight
+        integer :: i, n
+
+        select type (args)
+        type is (real(real64))
+            scale = args
+        class default
+            error stop "Missing objective scale"
+        end select
+        n = size(x)
+        common = 0.05d0 * sum(x - 1.0d0) / real(n, real64)
+        do i = 1, n
+            d = x(i) - 1.0d0
+            weight = 0.1d0 + 0.9d0 * real(i, real64) / real(n, real64)
+            g(i) = scale * (weight*d + 0.04d0*d**3 + common)
+        end do
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine trace_coupled_gradient(x, g, args)
+        !! Records the first five points while evaluating the gradient.
+        real(real64), intent(in), dimension(:) :: x
+            !! Optimization variables.
+        real(real64), intent(out), dimension(:) :: g
+            !! Gradient at x.
+        class(*), intent(in), optional :: args
+            !! Real-valued positive objective scale.
+
+        call coupled_gradient(x, g, args)
+        bfgs_trace_count = bfgs_trace_count + 1
+        if (bfgs_trace_count <= size(bfgs_trace, 2)) &
+            bfgs_trace(:,bfgs_trace_count) = x
+    end subroutine
 
 ! ******************************************************************************
 ! NELDER-MEAD METHOD
@@ -336,6 +415,134 @@ contains
         ! Formatting
 100     format(A)
 101     format(A, F8.5, A, F8.5, A)
+    end function
+
+! ------------------------------------------------------------------------------
+    function test_bfgs_coupled() result(check)
+        !! Checks coupled BFGS updates with and without a line search.
+        integer, parameter :: n = 8
+        type(bfgs) :: solver
+        type(fcnnvar_helper) :: obj
+        type(iteration_behavior) :: ib
+        procedure(fcnnvar), pointer :: fcn
+        procedure(gradientfcn), pointer :: grad
+        real(real64) :: x(n), g(n), f, scale
+        integer :: i, mode, scaling
+        logical :: check
+
+        fcn => coupled_objective
+        grad => coupled_gradient
+        call obj%set_fcn(fcn, n)
+        call obj%set_gradient_fcn(grad)
+        call solver%set_max_fcn_evals(2000)
+        call solver%set_var_tolerance(1.0d-14)
+        check = .true.
+        do scaling = 1, 2
+            scale = 1.0d0
+            if (scaling == 2) scale = 1.0d-6
+            call solver%set_tolerance(1.0d-9 * scale)
+            do mode = 1, 2
+                call solver%set_use_line_search(mode == 1)
+                do i = 1, n
+                    x(i) = 0.2d0 + 0.1d0 * real(i, real64)
+                end do
+                call solver%solve(obj, x, f, ib, args = scale)
+                call coupled_gradient(x, g, scale)
+                if (.not.all(ieee_is_finite(x)) .or. &
+                    .not.ieee_is_finite(f) .or. &
+                    .not.all(ieee_is_finite(g)) .or. &
+                    .not.(ib%converge_on_chng .or. &
+                    ib%converge_on_zero_diff) .or. &
+                    ib%iter_count < 3 .or. &
+                    maxval(abs(x - 1.0d0)) > 1.0d-6 .or. &
+                    norm2(g) > 1.0d-7 * scale .or. &
+                    abs(f - coupled_objective(x, scale)) > 1.0d-12) then
+                    check = .false.
+                    print *, "BFGS coupled update failed:", scaling, mode
+                end if
+            end do
+        end do
+    end function
+
+! ------------------------------------------------------------------------------
+    function test_bfgs_trajectory() result(check)
+        !! Compares BFGS steps with an independently assembled Hessian update.
+        type(bfgs) :: solver
+        type(fcnnvar_helper) :: obj
+        type(iteration_behavior) :: ib
+        procedure(fcnnvar), pointer :: fcn
+        procedure(gradientfcn), pointer :: grad
+        real(real64) :: x(2), f, scale, g0(2), g1(2), s(2), y(2), bs(2)
+        real(real64) :: b(2,2), expected(2), beta, det, yds, sbs
+        integer :: i, j, k
+        logical :: check
+
+        fcn => coupled_objective
+        grad => trace_coupled_gradient
+        call obj%set_fcn(fcn, 2)
+        call obj%set_gradient_fcn(grad)
+        call solver%set_use_line_search(.false.)
+        call solver%set_tolerance(1.0d-12)
+        scale = 1.0d0
+        x = [0.3d0, -0.1d0]
+        bfgs_trace_count = 0
+        call solver%solve(obj, x, f, ib, args = scale)
+        check = bfgs_trace_count >= 5 .and. ieee_is_finite(f) .and. &
+            (ib%converge_on_chng .or. ib%converge_on_zero_diff)
+        if (.not.check) then
+            print *, "BFGS trajectory did not reach the required steps"
+            return
+        end if
+        if (.not.all(ieee_is_finite(bfgs_trace))) then
+            print *, "BFGS trajectory contains a nonfinite point"
+            check = .false.
+            return
+        end if
+
+        call coupled_gradient(bfgs_trace(:,1), g0, scale)
+        call coupled_gradient(bfgs_trace(:,2), g1, scale)
+        s = bfgs_trace(:,2) - bfgs_trace(:,1)
+        y = g1 - g0
+        beta = dot_product(y, y) / dot_product(y, s)
+        b = 0.0d0
+        b(1,1) = beta
+        b(2,2) = beta
+        do k = 2, 3
+            call coupled_gradient(bfgs_trace(:,k), g0, scale)
+            call coupled_gradient(bfgs_trace(:,k+1), g1, scale)
+            s = bfgs_trace(:,k+1) - bfgs_trace(:,k)
+            y = g1 - g0
+            bs = matmul(b, s)
+            yds = dot_product(y, s)
+            sbs = dot_product(s, bs)
+            if (.not.ieee_is_finite(yds) .or. .not.ieee_is_finite(sbs) .or. &
+                yds <= 1.0d-10 .or. sbs <= 0.0d0) then
+                print *, "BFGS trajectory did not exercise rank updates"
+                check = .false.
+                return
+            end if
+            do j = 1, 2
+                do i = 1, 2
+                    b(i,j) = b(i,j) + y(i)*y(j)/yds - bs(i)*bs(j)/sbs
+                end do
+            end do
+            det = b(1,1)*b(2,2) - b(1,2)*b(2,1)
+            if (.not.ieee_is_finite(det) .or. det <= 0.0d0) then
+                print *, "BFGS reference Hessian is not positive definite"
+                check = .false.
+                return
+            end if
+            expected(1) = bfgs_trace(1,k+1) - &
+                (b(2,2)*g1(1) - b(1,2)*g1(2)) / det
+            expected(2) = bfgs_trace(2,k+1) - &
+                (b(1,1)*g1(2) - b(2,1)*g1(1)) / det
+            if (.not.all(ieee_is_finite(expected)) .or. &
+                maxval(abs(expected - bfgs_trace(:,k+2))) > 1.0d-10) then
+                print *, "BFGS step differs from reference Hessian update"
+                check = .false.
+                return
+            end if
+        end do
     end function
 
 ! ------------------------------------------------------------------------------

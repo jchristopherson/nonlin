@@ -35,24 +35,18 @@ module nonlin_solve
     implicit none
     private
     public :: line_search_solver
+    public :: line_search_settings
     public :: quasi_newton_solver
     public :: newton_solver
     public :: brent_solver
     public :: newton_1var_solver
 
-    type, abstract, extends(equation_solver) :: line_search_solver
-        !! A base class for nonlinear solvers that improve convergence by
-        !! combining a search direction with a line search.  At each iteration
-        !! the step is taken as
-        !! $$ x_{k+1} = x_k + \alpha_k p_k $$
-        !! where the step length $\alpha_k$ is chosen to satisfy a sufficient
-        !! decrease condition such as the Armijo rule
-        !! $$ f(x_k + \alpha_k p_k) \le f(x_k) + c_1 \alpha_k \nabla f(x_k)^T p_k $$. 
+    type :: line_search_settings
+        !! Line-search configuration shared by nonlinear solver types.
         class(line_search), private, allocatable :: m_lineSearch
-            !! The line search module.
+            !! The configured line search.
         logical, private :: m_useLineSearch = .true.
-            !! Set to true if a line search should be used regardless of the 
-            !! status of m_lineSearch
+            !! Whether the line search is enabled.
     contains
         procedure, public :: get_line_search => lss_get_line_search
         procedure, public :: set_line_search => lss_set_line_search
@@ -61,6 +55,23 @@ module nonlin_solve
             lss_is_line_search_defined
         procedure, public :: get_use_line_search => lss_get_use_search
         procedure, public :: set_use_line_search => lss_set_use_search
+    end type
+
+    type, abstract, extends(equation_solver) :: line_search_solver
+        !! A base class for nonlinear solvers that improve convergence by
+        !! combining a search direction with a line search. At each iteration,
+        !! \(x_{k+1} = x_k + \alpha_k p_k\), where \(\alpha_k\) is chosen
+        !! to satisfy a sufficient decrease condition such as the Armijo rule
+        !! \(f(x_k+\alpha_k p_k) \le f(x_k)+c_1\alpha_k\nabla f(x_k)^T p_k\).
+        type(line_search_settings), private :: search_settings
+            !! The line-search configuration.
+    contains
+        procedure, public :: get_line_search => lsolver_get_line_search
+        procedure, public :: set_line_search => lsolver_set_line_search
+        procedure, public :: set_default_line_search => lsolver_set_default
+        procedure, public :: is_line_search_defined => lsolver_is_defined
+        procedure, public :: get_use_line_search => lsolver_get_use_search
+        procedure, public :: set_use_line_search => lsolver_set_use_search
     end type
 
     type, extends(line_search_solver) :: quasi_newton_solver
@@ -114,8 +125,8 @@ contains
 ! ------------------------------------------------------------------------------
     subroutine lss_get_line_search(this, ls)
         !! Gets the line search module.
-        class(line_search_solver), intent(in) :: this
-            !! The [[line_search_solver]] object.
+        class(line_search_settings), intent(in) :: this
+            !! The [[line_search_settings]] object.
         class(line_search), intent(out), allocatable :: ls
             !! The [[line_search]] object.
         if (allocated(this%m_lineSearch)) &
@@ -125,8 +136,8 @@ contains
 ! ----------------------
     subroutine lss_set_line_search(this, ls)
         !! Sets the line search module.
-        class(line_search_solver), intent(inout) :: this
-            !! The [[line_search_solver]] object.
+        class(line_search_settings), intent(inout) :: this
+            !! The [[line_search_settings]] object.
         class(line_search), intent(in) :: ls
             !! The [[line_search]] object.
         if (allocated(this%m_lineSearch)) deallocate(this%m_lineSearch)
@@ -137,8 +148,8 @@ contains
     subroutine lss_set_default(this)
         !! Establishes a default line_search object for the line search
         !! module.
-        class(line_search_solver), intent(inout) :: this
-            !! The [[line_search_solver]] object.
+        class(line_search_settings), intent(inout) :: this
+            !! The [[line_search_settings]] object.
         type(line_search) :: ls
         call this%set_line_search(ls)
     end subroutine
@@ -146,8 +157,8 @@ contains
 ! ------------------------------------------------------------------------------
     pure function lss_is_line_search_defined(this) result(x)
         !! Tests to see if a line search module is defined.
-        class(line_search_solver), intent(in) :: this
-            !! The [[line_search_solver]] object.
+        class(line_search_settings), intent(in) :: this
+            !! The [[line_search_settings]] object.
         logical :: x
             !! Returns true if a module is defined; else, false.
         x = allocated(this%m_lineSearch)
@@ -156,8 +167,8 @@ contains
 ! ------------------------------------------------------------------------------
     pure function lss_get_use_search(this) result(x)
         !! Gets a value determining if a line-search should be employed.
-        class(line_search_solver), intent(in) :: this
-            !! The [[line_search_solver]] object.
+        class(line_search_settings), intent(in) :: this
+            !! The [[line_search_settings]] object.
         logical :: x
             !! Returns true if a line search should be used; else, false.
         x = this%m_useLineSearch
@@ -166,11 +177,66 @@ contains
 ! --------------------
     subroutine lss_set_use_search(this, x)
         !! Sets a value determining if a line-search should be employed.
-        class(line_search_solver), intent(inout) :: this
-            !! The [[line_search_solver]] object.
+        class(line_search_settings), intent(inout) :: this
+            !! The [[line_search_settings]] object.
         logical, intent(in) :: x
             !! Set to true if a line search should be used; else, false.
         this%m_useLineSearch = x
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine lsolver_get_line_search(this, ls)
+        !! Gets a copy of the configured line search.
+        class(line_search_solver), intent(in) :: this
+            !! The nonlinear solver.
+        class(line_search), allocatable, intent(out) :: ls
+            !! The copy, unallocated if no line search is configured.
+        call this%search_settings%get_line_search(ls)
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine lsolver_set_line_search(this, ls)
+        !! Sets a copy of the line search.
+        class(line_search_solver), intent(inout) :: this
+            !! The nonlinear solver.
+        class(line_search), intent(in) :: ls
+            !! The line search to copy.
+        call this%search_settings%set_line_search(ls)
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine lsolver_set_default(this)
+        !! Configures the default line search.
+        class(line_search_solver), intent(inout) :: this
+            !! The nonlinear solver.
+        type(line_search) :: ls
+        call this%set_line_search(ls)
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    pure logical function lsolver_is_defined(this)
+        !! Returns whether a line search is configured.
+        class(line_search_solver), intent(in) :: this
+            !! The nonlinear solver.
+        lsolver_is_defined = this%search_settings%is_line_search_defined()
+    end function
+
+! ------------------------------------------------------------------------------
+    pure logical function lsolver_get_use_search(this)
+        !! Returns whether line search is enabled.
+        class(line_search_solver), intent(in) :: this
+            !! The nonlinear solver.
+        lsolver_get_use_search = this%search_settings%get_use_line_search()
+    end function
+
+! ------------------------------------------------------------------------------
+    subroutine lsolver_set_use_search(this, x)
+        !! Enables or disables the line search.
+        class(line_search_solver), intent(inout) :: this
+            !! The nonlinear solver.
+        logical, intent(in) :: x
+            !! True to enable line search; false to disable it.
+        call this%search_settings%set_use_line_search(x)
     end subroutine
 
 ! ******************************************************************************
@@ -1106,7 +1172,6 @@ contains
         end if
 
         ! Report out iteration statistics and other optional outputs
-        if (present(f)) f = ff
         if (present(ib)) then
             ib%iter_count = iter
             ib%fcn_count = neval

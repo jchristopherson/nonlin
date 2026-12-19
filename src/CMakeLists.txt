@@ -18,12 +18,13 @@ set(NONLIN_SOURCES
     ${dir}/nonlin_simple.f90
     ${dir}/nonlin_continuation.f90
     ${dir}/nonlin_sparse_solve.f90
+    ${dir}/nonlin_jfnk.f90
 )
 set(NONLIN_SOURCES ${NONLIN_SOURCES} PARENT_SCOPE)
 
 # Dependecies
 include(FetchContent)
-find_package(linalg 4.0 QUIET)
+find_package(linalg 4.1 QUIET)
 find_package(autodiff 1.1 QUIET)
 find_package(OpenMP REQUIRED COMPONENTS Fortran)
 
@@ -49,6 +50,9 @@ if (NOT autodiff_FOUND)
         GIT_TAG "main"
     )
     FetchContent_MakeAvailable(autodiff)
+    if(WIN32 AND CMAKE_Fortran_COMPILER_ID MATCHES "^Intel(LLVM)?$")
+        set_target_properties(autodiff PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+    endif()
     set(AUTODIFF_LIBRARIES autodiff)
     set(BUILD_AUTODIFF TRUE)
 else()

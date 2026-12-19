@@ -56,6 +56,84 @@
                 "CMAKE_BUILD_TYPE": "Release",
                 "BUILD_SHARED_LIBS": "OFF"
             }
+        },
+        {
+            "name": "gfortran-benchmark",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/gfortran-benchmark",
+            "cacheVariables": 
+            {
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_Fortran_COMPILER": "gfortran",
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "BUILD_SHARED_LIBS": "OFF",
+                "BUILD_NONLIN_BENCHMARKS": "ON"
+            }
+        },
+        {
+            "name": "ifx-debug-shared",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/ifx-debug-shared",
+            "cacheVariables": 
+            {
+                "CMAKE_C_COMPILER": "cl",
+                "CMAKE_Fortran_COMPILER": "ifx",
+                "CMAKE_BUILD_TYPE": "Debug",
+                "BUILD_SHARED_LIBS": "ON",
+                "BUILD_NONLIN_EXAMPLES": "ON",
+                "BUILD_TESTING": "ON"
+            }
+        },
+        {
+            "name": "ifx-release-shared",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/ifx-release-shared",
+            "cacheVariables": 
+            {
+                "CMAKE_C_COMPILER": "cl",
+                "CMAKE_Fortran_COMPILER": "ifx",
+                "CMAKE_BUILD_TYPE": "Release",
+                "BUILD_SHARED_LIBS": "ON"
+            }
+        },
+        {
+            "name": "ifx-debug-static",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/ifx-debug-static",
+            "cacheVariables": 
+            {
+                "CMAKE_C_COMPILER": "cl",
+                "CMAKE_Fortran_COMPILER": "ifx",
+                "CMAKE_BUILD_TYPE": "Debug",
+                "BUILD_SHARED_LIBS": "OFF",
+                "BUILD_NONLIN_EXAMPLES": "ON",
+                "BUILD_TESTING": "ON"
+            }
+        },
+        {
+            "name": "ifx-release-static",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/ifx-release-static",
+            "cacheVariables": 
+            {
+                "CMAKE_C_COMPILER": "cl",
+                "CMAKE_Fortran_COMPILER": "ifx",
+                "CMAKE_BUILD_TYPE": "Release",
+                "BUILD_SHARED_LIBS": "OFF"
+            }
+        },
+        {
+            "name": "ifx-benchmark",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/ifx-benchmark",
+            "cacheVariables": 
+            {
+                "CMAKE_C_COMPILER": "cl",
+                "CMAKE_Fortran_COMPILER": "ifx",
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "BUILD_SHARED_LIBS": "OFF",
+                "BUILD_NONLIN_BENCHMARKS": "ON"
+            }
         }
     ]
 }

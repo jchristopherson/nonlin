@@ -49,7 +49,8 @@ module nonlin_continuation
         !! Adaptive parameter continuation for square nonlinear systems.
         !! The default homotopy connects the initial guess x0 to the target
         !! system F(x)=0. Its Jacobian uses vecfcn_helper, which selects an
-        !! analytic Jacobian, AD, or finite differences for the target system.
+        !! analytic Jacobian, JVP, AD, or finite differences for the target
+        !! system.
         !! A custom homotopy must satisfy H(x0,0)=0 and H(x,1)=F(x).
         !!
         !! Fixed-parameter continuation is the default. Pseudo-arclength mode
@@ -632,8 +633,8 @@ contains
 ! ------------------------------------------------------------------------------
     subroutine cs_homotopy_jacobian(this, fcn, x, x0, lambda, jac, args)
         !! Evaluate \(J_H=(1-\lambda)I+\lambda*J_F\). [[vecfcn_helper]] selects 
-        !! an analytic Jacobian, AD, or finite differences for \(J_F\). A custom
-        !! homotopy override should also override this binding accordingly.
+        !! an analytic Jacobian, JVP, AD, or finite differences for \(J_F\).
+        !! A custom homotopy override should also override this binding.
         class(continuation_solver), intent(inout) :: this
             !! The continuation solver instance.
         class(vecfcn_helper), intent(inout) :: fcn

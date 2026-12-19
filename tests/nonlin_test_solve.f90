@@ -42,6 +42,8 @@ module nonlin_test_solve
     public :: test_least_squares_2
     public :: test_least_squares_3
     public :: test_least_squares_4
+    public :: test_least_squares_qr
+    public :: test_least_squares_empty
     public :: test_brent_1
     public :: test_brent_2
     public :: test_newton_1var_1
@@ -52,13 +54,242 @@ module nonlin_test_solve
     public :: test_constrained_least_squares_3
     public :: test_constrained_least_squares_4
     public :: test_constrained_least_squares_bounds
+    public :: test_constrained_trust_region
+    public :: test_constrained_projected_gradient
     public :: test_vector_solvers_ad
     public :: test_vector_solver_robustness
     public :: test_newton_line_search
     public :: test_newton_line_search_invalid
     integer :: vector_ad_calls = 0, vector_jac_calls = 0
     integer :: newton_line_search_calls = 0
+    integer :: constrained_trial_count = 0
+    real(real64) :: constrained_first_trial(2), constrained_later_trial
+    type :: least_squares_linear_problem
+        real(real64) :: a(5,3), b(5)
+    end type
 contains
+    subroutine constrained_gradient_fcn(x, f, args)
+        !! Evaluates a linear residual with an optional constant residual.
+        real(real64), intent(in), dimension(:) :: x
+            !! Current solution estimate.
+        real(real64), intent(out), dimension(:) :: f
+            !! Residual vector.
+        class(*), intent(in), optional :: args
+            !! Real-valued target for the linear residual.
+
+        select type (args)
+        type is (real(real64))
+            f(1) = x(1) - args
+        class default
+            error stop "Missing projected-gradient test target"
+        end select
+        if (size(f) > 1) f(2) = 1.0d0
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine constrained_gradient_jac(x, jac, args)
+        !! Evaluates the Jacobian of the projected-gradient test problem.
+        real(real64), intent(in), dimension(:) :: x
+            !! Current solution estimate.
+        real(real64), intent(out), dimension(:,:) :: jac
+            !! Residual Jacobian.
+        class(*), intent(in), optional :: args
+            !! Unused callback data.
+
+        jac = 0.0d0
+        jac(1,1) = 1.0d0
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    function test_constrained_projected_gradient() result(rst)
+        !! Checks projected stationarity and nonstationary small reductions.
+        type(vecfcn_helper) :: equations
+        type(constrained_least_squares_solver) :: solver
+        type(iteration_behavior) :: ib
+        procedure(vecfcn), pointer :: callback
+        procedure(jacobianfcn), pointer :: jacobian_callback
+        real(real64) :: x(1), f(2)
+        logical :: rst
+
+        rst = .false.
+        callback => constrained_gradient_fcn
+        jacobian_callback => constrained_gradient_jac
+        call equations%set_fcn(callback, 1, 1)
+        call equations%set_jacobian(jacobian_callback)
+        call solver%set_lower_limits([0.0d0])
+        call solver%set_upper_limits([1.0d0])
+        call solver%set_max_fcn_evals(2)
+
+        ! A tiny accepted reduction must not certify a nonstationary point.
+        call solver%set_trust_region_radius(1.0d-9)
+        x = 0.5d0
+        call solver%solve(equations, x, f(1:1), ib, args = 2.0d0)
+        if (ib%converge_on_fcn .or. ib%converge_on_chng .or. &
+            ib%converge_on_zero_diff .or. .not.ieee_is_nan(f(1))) then
+            print *, "Nonstationary small reduction reported convergence"
+            return
+        end if
+
+        ! A small accepted step also requires projected stationarity.
+        call solver%set_trust_region_radius(0.1d0)
+        call solver%set_var_tolerance(1.0d0)
+        x = 0.5d0
+        call solver%solve(equations, x, f(1:1), ib, args = 2.0d0)
+        if (ib%converge_on_fcn .or. ib%converge_on_chng .or. &
+            ib%converge_on_zero_diff .or. .not.ieee_is_nan(f(1))) then
+            print *, "Nonstationary small step reported convergence"
+            return
+        end if
+        call solver%set_var_tolerance(1.0d-12)
+
+        ! The final accepted step reaches an upper-bound minimum with f /= 0.
+        call solver%set_trust_region_radius(1.0d0)
+        x = 0.5d0
+        call solver%solve(equations, x, f(1:1), ib, args = 2.0d0)
+        if (.not.(ib%converge_on_fcn .or. ib%converge_on_chng .or. &
+            ib%converge_on_zero_diff) .or. abs(x(1) - 1.0d0) > 1.0d-12 &
+            .or. abs(f(1) + 1.0d0) > 1.0d-12) then
+            print *, "Upper-bound stationarity was not detected"
+            return
+        end if
+
+        ! A lower-bound minimum can be stationary before taking any step.
+        x = 0.0d0
+        call solver%solve(equations, x, f(1:1), ib, args = -1.0d0)
+        if (.not.ib%converge_on_zero_diff .or. abs(f(1) - 1.0d0) > &
+            1.0d-12) then
+            print *, "Lower-bound stationarity was not detected"
+            return
+        end if
+
+        ! An interior least-squares minimum need not have zero residual.
+        call equations%set_fcn(callback, 2, 1)
+        call equations%set_jacobian(jacobian_callback)
+        x = 0.5d0
+        call solver%solve(equations, x, f, ib, args = 0.5d0)
+        if (.not.ib%converge_on_zero_diff .or. &
+            maxval(abs(f - [0.0d0, 1.0d0])) > 1.0d-12) then
+            print *, "Interior stationarity was not detected"
+            return
+        end if
+
+        ! Gradient components use the documented variable scale.
+        call equations%set_fcn(callback, 1, 1)
+        call equations%set_jacobian(jacobian_callback)
+        call solver%set_lower_limits([-2000.0d0])
+        call solver%set_upper_limits([2000.0d0])
+        call solver%set_max_fcn_evals(1)
+        call solver%set_gradient_tolerance(5.0d-4)
+        x = 1000.0d0
+        call solver%solve(equations, x, f(1:1), ib, args = 1001.0d0)
+        if (ib%converge_on_fcn .or. ib%converge_on_chng .or. &
+            ib%converge_on_zero_diff .or. .not.ieee_is_nan(f(1))) then
+            print *, "Projected gradient exceeded tolerance"
+            return
+        end if
+        call solver%set_gradient_tolerance(2.0d-3)
+        x = 1000.0d0
+        call solver%solve(equations, x, f(1:1), ib, args = 1001.0d0)
+        if (.not.ib%converge_on_zero_diff .or. ib%fcn_count /= 1 .or. &
+            abs(f(1) + 1.0d0) > 1.0d-12) then
+            print *, "Scaled projected gradient was not detected"
+            return
+        end if
+        rst = .true.
+    end function
+
+! ------------------------------------------------------------------------------
+    subroutine constrained_trust_fcn(x, f, args)
+        !! Evaluates the linear dogleg and narrow-valley test problems.
+        real(real64), intent(in), dimension(:) :: x
+            !! Current solution estimate.
+        real(real64), intent(out), dimension(:) :: f
+            !! Residual vector.
+        class(*), intent(in), optional :: args
+            !! Unused callback data.
+
+        constrained_trial_count = constrained_trial_count + 1
+        if (size(x) == 2) then
+            if (constrained_trial_count == 2) constrained_first_trial = x
+            f = [x(1) - 1.0d0, 3.0d0 * (x(2) - 1.5d0)]
+        else
+            if (constrained_trial_count == 13) constrained_later_trial = x(1)
+            f(1) = 1.0d0 - x(1) + 50000.0d0 * x(1)**2
+        end if
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine constrained_trust_jac(x, jac, args)
+        !! Evaluates the exact Jacobian of the trust-region test problems.
+        real(real64), intent(in), dimension(:) :: x
+            !! Current solution estimate.
+        real(real64), intent(out), dimension(:,:) :: jac
+            !! Residual Jacobian.
+        class(*), intent(in), optional :: args
+            !! Unused callback data.
+
+        jac = 0.0d0
+        if (size(x) == 2) then
+            jac(1,1) = 1.0d0
+            jac(2,2) = 3.0d0
+        else
+            jac(1,1) = -1.0d0 + 100000.0d0 * x(1)
+        end if
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    function test_constrained_trust_region() result(rst)
+        !! Checks scaled dogleg interpolation and rejected-step radius updates.
+        type(vecfcn_helper) :: equations
+        type(constrained_least_squares_solver) :: solver
+        procedure(vecfcn), pointer :: callback
+        procedure(jacobianfcn), pointer :: jacobian_callback
+        real(real64) :: x(2), f(2), step(2)
+        real(real64) :: x1(1), f1(1)
+        logical :: rst
+
+        rst = .false.
+        callback => constrained_trust_fcn
+        jacobian_callback => constrained_trust_jac
+        call equations%set_fcn(callback, 2, 2)
+        call equations%set_jacobian(jacobian_callback)
+        call solver%set_lower_limits([0.0d0, 0.0d0])
+        call solver%set_upper_limits([10.0d0, 10.0d0])
+        call solver%set_trust_region_radius(2.5d0)
+        call solver%set_max_fcn_evals(2)
+        x = [0.25d0, 0.5d0]
+        constrained_trial_count = 0
+        constrained_first_trial = -1.0d0
+        call solver%solve(equations, x, f)
+        step = constrained_first_trial - [0.25d0, 0.5d0]
+        if (constrained_trial_count < 2 .or. &
+            abs(norm2(step * [4.0d0, 2.0d0]) - 2.5d0) > 1.0d-10 .or. &
+            maxval(abs(step - [0.3726593629321158d0, &
+                1.0034938947876655d0])) > 1.0d-10) then
+            print *, "Scaled dogleg step is incorrect:", step
+            return
+        end if
+
+        call equations%set_fcn(callback, 1, 1)
+        call equations%set_jacobian(jacobian_callback)
+        call solver%set_lower_limits([-1.0d0])
+        call solver%set_upper_limits([1.0d0])
+        call solver%set_trust_region_radius(0.05d0)
+        call solver%set_max_fcn_evals(13)
+        x1 = 0.0d0
+        constrained_trial_count = 0
+        constrained_later_trial = -1.0d0
+        call solver%solve(equations, x1, f1)
+        if (constrained_trial_count < 13 .or. &
+            abs(constrained_later_trial - 0.00625d0) > 1.0d-12) then
+            print *, "Rejected step did not shrink radius:", &
+                constrained_later_trial
+            return
+        end if
+        rst = .true.
+    end function
+
+! ------------------------------------------------------------------------------
     subroutine newton_line_search_fcn(x, f, args)
         real(real64), intent(in) :: x(:)
         real(real64), intent(out) :: f(:)
@@ -735,6 +966,182 @@ contains
 101     format(A, F9.5, A, F9.5)
 102     format(A, L)
     end function
+
+! ------------------------------------------------------------------------------
+    subroutine least_squares_linear_fcn(x, f, args)
+        !! Evaluates the rectangular linear least-squares test problem.
+        real(real64), intent(in), dimension(:) :: x
+            !! Current solution estimate.
+        real(real64), intent(out), dimension(:) :: f
+            !! Residual vector.
+        class(*), intent(in), optional :: args
+            !! The coefficient matrix and right-hand side.
+
+        select type (args)
+        type is (least_squares_linear_problem)
+            f = matmul(args%a, x) - args%b
+        class default
+            error stop "Missing linear least-squares test data"
+        end select
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine least_squares_linear_jac(x, jac, args)
+        !! Evaluates the rectangular linear test Jacobian.
+        real(real64), intent(in), dimension(:) :: x
+            !! Current solution estimate.
+        real(real64), intent(out), dimension(:,:) :: jac
+            !! Residual Jacobian.
+        class(*), intent(in), optional :: args
+            !! The coefficient matrix and right-hand side.
+
+        select type (args)
+        type is (least_squares_linear_problem)
+            jac = args%a
+        class default
+            error stop "Missing linear least-squares test data"
+        end select
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine least_squares_linear_ad(x, f, args)
+        !! Evaluates the linear test residual for automatic differentiation.
+        type(dual), intent(in), dimension(:) :: x
+            !! Current solution estimate and derivative seeds.
+        type(dual), intent(out), dimension(:) :: f
+            !! Residual values and derivatives.
+        class(*), intent(in), optional :: args
+            !! The coefficient matrix and right-hand side.
+        integer :: i, j
+
+        select type (args)
+        type is (least_squares_linear_problem)
+            do i = 1, size(f)
+                f(i) = -args%b(i)
+                do j = 1, size(x)
+                    f(i) = f(i) + args%a(i,j) * x(j)
+                end do
+            end do
+        class default
+            error stop "Missing linear least-squares test data"
+        end select
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    function test_least_squares_qr() result(check)
+        !! Checks pivoting, scaling, and rank-sensitive rectangular solves.
+        type(least_squares_linear_problem) :: problem
+        type(least_squares_solver) :: solver
+        type(iteration_behavior) :: ib
+        procedure(vecfcn), pointer :: fcn
+        procedure(jacobianfcn), pointer :: jac
+        procedure(vector_function), pointer :: auto_fcn
+        real(real64) :: x(3), f(5), initial(3), target(3), residual(5)
+        real(real64) :: expected_norm, tolerance
+        integer :: testcase, mode
+        logical :: check, valid
+
+        check = .true.
+        fcn => least_squares_linear_fcn
+        jac => least_squares_linear_jac
+        auto_fcn => least_squares_linear_ad
+        call solver%set_step_scaling_factor(0.1d0)
+        call solver%set_max_fcn_evals(500)
+
+        do testcase = 1, 4
+            problem%a = 0.0d0
+            problem%b = 0.0d0
+            target = 0.0d0
+            select case (testcase)
+            case (1)
+                ! Strongly scaled, full-rank columns force a nontrivial pivot.
+                problem%a(1,1) = 1.0d-3
+                problem%a(2,2) = 1.0d3
+                problem%a(1:3,3) = [1.0d0, 2.0d0, 3.0d0]
+                target = [1.25d0, -0.002d0, 1.5d0]
+                problem%b = matmul(problem%a, target)
+                problem%b(5) = 0.25d0
+                initial = [4.0d0, 2.0d0, -3.0d0]
+                expected_norm = 0.25d0
+            case (2)
+                ! Dependent and zero columns admit multiple valid solutions.
+                problem%a(:,1) = [1.0d0, 2.0d0, 0.0d0, 0.0d0, 0.0d0]
+                problem%a(:,2) = 2.0d0 * problem%a(:,1)
+                problem%b = [3.0d0, 6.0d0, 1.0d0, 0.0d0, 0.0d0]
+                initial = 0.0d0
+                expected_norm = 1.0d0
+            case (3)
+                problem%a(1,1:2) = 1.0d0
+                problem%a(2,2) = 1.0d-7
+                problem%a(3,3) = 1.0d0
+                target = [1.0d0, 2.0d0, -0.5d0]
+                problem%b = matmul(problem%a, target)
+                problem%b(5) = 1.0d-8
+                initial = 0.0d0
+                expected_norm = 1.0d-8
+            case (4)
+                problem%b = [1.0d0, -2.0d0, 3.0d0, 0.0d0, 0.0d0]
+                initial = [1.0d0, 2.0d0, 3.0d0]
+                expected_norm = sqrt(14.0d0)
+            end select
+
+            do mode = 1, 3
+                ! FD cannot resolve the deliberately near-dependent column.
+                if (testcase == 3 .and. mode == 2) cycle
+                block
+                    type(vecfcn_helper) :: equations
+                    if (mode == 3) then
+                        call equations%set_auto_fcn(auto_fcn, 5, 3)
+                    else
+                        call equations%set_fcn(fcn, 5, 3)
+                        if (mode == 1) call equations%set_jacobian(jac)
+                    end if
+                    x = initial
+                    call solver%solve(equations, x, f, ib, args = problem)
+                end block
+
+                valid = all(ieee_is_finite(x)) .and. all(ieee_is_finite(f))
+                valid = valid .and. (ib%converge_on_fcn .or. &
+                    ib%converge_on_chng .or. ib%converge_on_zero_diff)
+                if (valid) then
+                    residual = matmul(problem%a, x) - problem%b
+                    tolerance = 1.0d-7
+                    if (testcase == 3) tolerance = 1.0d-10
+                    valid = abs(norm2(residual) - expected_norm) < tolerance
+                    valid = valid .and. maxval(abs(f - residual)) < tolerance
+                    select case (testcase)
+                    case (1, 3)
+                        valid = valid .and. &
+                            maxval(abs(x - target)) < 1.0d-5
+                    case (2)
+                        valid = valid .and. &
+                            abs(x(1) + 2.0d0 * x(2) - 3.0d0) < tolerance
+                    case (4)
+                        valid = valid .and. maxval(abs(x - initial)) < tolerance
+                    end select
+                end if
+                if (.not.valid) then
+                    check = .false.
+                    print *, "Least-squares QR case/mode failed:", &
+                        testcase, mode
+                    print *, "Solution:", x, " residual:", f
+                end if
+            end do
+        end do
+    end function
+
+! ------------------------------------------------------------------------------
+    subroutine test_least_squares_empty()
+        !! Checks that empty systems are rejected before the LAPACK calls.
+        type(vecfcn_helper) :: equations
+        type(least_squares_solver) :: solver
+        procedure(vecfcn), pointer :: fcn
+        real(real64) :: x(0), f(0)
+
+        fcn => least_squares_linear_fcn
+        call equations%set_fcn(fcn, 0, 0)
+        call solver%solve(equations, x, f)
+    end subroutine
 
 ! ------------------------------------------------------------------------------
     function test_least_squares_1() result(check)

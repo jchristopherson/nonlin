@@ -10,6 +10,7 @@ A Fortran library for nonlinear equations, nonlinear least squares, local optimi
 ## Documentation
 
 See the [NONLIN API documentation](https://jchristopherson.github.io/nonlin/).
+Benchmark instructions and results are in [benchmarks](benchmarks/README.md).
 
 ## Capabilities Matrix
 
@@ -19,12 +20,13 @@ Here, M is the number of residual equations and N is the number of unknowns. AD 
 | --- | --- | --- | --- | --- | --- | --- |
 | `brent_solver` | One scalar root | Not needed | Not needed | No | Root bracket | No |
 | `newton_1var_solver` | One scalar root | Yes | First derivative | No | Root bracket | No |
-| `newton_solver` | Nonlinear system, M = N | Yes | Jacobian | Yes | No | AD and finite differences |
+| `newton_solver` | Nonlinear system, M = N | Yes | Jacobian or JVP | Yes | No | JVP, AD and finite differences |
 | `sparse_newton_solver` | Sparse nonlinear system, M = N | No | CSR Jacobian required | Residual only | No | User callback |
-| `quasi_newton_solver` | Nonlinear system, M = N | Yes | Jacobian | Yes | No | AD and finite differences |
-| `continuation_solver` | Nonlinear system, M = N | Yes | Jacobian | Yes | No | AD and finite differences |
-| `least_squares_solver` | Minimize sum of squared residuals, M >= N | Yes | Jacobian | Yes | No | AD and finite differences |
-| `constrained_least_squares_solver` | Minimize sum of squared residuals, M >= N | Yes | Jacobian | Yes | Variable box bounds | AD and finite differences |
+| `jfnk_solver` | Matrix-free nonlinear system, M = N | Yes | JVP | JVP | No | User callback |
+| `quasi_newton_solver` | Nonlinear system, M = N | Yes | Jacobian or JVP | Yes | No | JVP, AD and finite differences |
+| `continuation_solver` | Nonlinear system, M = N | Yes | Jacobian or JVP | Yes | No | JVP, AD and finite differences |
+| `least_squares_solver` | Minimize sum of squared residuals, M >= N | Yes | Jacobian or JVP | Yes | No | JVP, AD and finite differences |
+| `constrained_least_squares_solver` | Minimize sum of squared residuals, M >= N | Yes | Jacobian or JVP | Yes | Variable box bounds | JVP, AD and finite differences |
 | `nelder_mead` | Scalar objective, N variables | Not needed | Not needed | Function values only | No | No |
 | `bfgs` | Scalar objective, N variables | Yes | Gradient | Yes | No | No |
 
@@ -32,11 +34,13 @@ The library also provides polynomial evaluation, fitting, arithmetic, and root c
 
 ### Derivatives and Threading
 
-- Vector solvers use `vecfcn_helper`: register a real-valued callback with `set_fcn`, an AD-compatible callback with `set_auto_fcn`, and an optional analytic Jacobian with `set_jacobian`.
+- Vector solvers use `vecfcn_helper`: register a real-valued callback with `set_fcn`, an AD-compatible callback with `set_auto_fcn`, an optional analytic Jacobian with `set_jacobian`, and an optional Jacobian-vector product with `set_jacobian_vector`.
 - Scalar-objective optimizers use `fcnnvar_helper`: register callbacks with `set_fcn` or `set_auto_fcn`, and an optional analytic gradient with `set_gradient_fcn`.
 - Scalar root solvers use `fcn1var_helper`; `set_diff` supplies an optional analytic first derivative for Newton's method.
-- For dense Jacobians and gradients, analytic derivatives take priority over AD; finite differences are the fallback. The sparse Newton solver instead requires a user-supplied CSR Jacobian. For function values, `vecfcn_helper` prefers the AD callback, while `fcnnvar_helper` prefers the ordinary callback if both are registered. Register only the AD callback for AD-only scalar-objective evaluation; when supplying both callbacks, ensure they describe the same function.
-- Vector Jacobian evaluation is serial by default. Set `obj%set_thread_count(n)` to request OpenMP workers for AD or finite-difference columns. This does not parallelize entire solver iterations or automatically parallelize user-supplied Jacobians.
+- Dense vector solvers choose derivatives in this order: explicit dense Jacobian, user JVP, AD, then finite differences. A user JVP is applied to each coordinate direction to assemble the dense Jacobian: this requires N products and dense storage and factorization; it does **not** make these solvers matrix-free. A nonzero JVP status produces a NaN Jacobian and the solver reports failure. Scalar-objective analytic gradients take priority over AD and finite differences.
+- Sparse Newton requires a user-supplied CSR Jacobian and does not assemble one from JVPs. If both are registered, it uses the CSR Jacobian; use `jfnk_solver` for matrix-free JVPs.
+- For function values, `vecfcn_helper` prefers the AD callback, while `fcnnvar_helper` prefers the ordinary callback if both are registered. When supplying multiple callbacks, ensure they describe the same function and derivatives.
+- Vector Jacobian evaluation is serial by default. Set `obj%set_thread_count(n)` to request OpenMP workers for user-JVP, AD or finite-difference **columns**. This does not parallelize entire solver iterations, user-supplied full Jacobians, or an individual JVP.
 - Multi-threaded callbacks must be thread-safe. Do not evaluate the same helper concurrently from separate callers; its workspaces are mutable. More threads are not necessarily faster for small or inexpensive problems.
 
 For a manually computed **exact Newton** direction `p` satisfying `J(xold)*p = -F(xold)`, `line_search%search_newton` performs residual-norm backtracking without a gradient. Pass `dir = p`, or pass an already shortened `dir = beta*p` together with `step_scale = beta` in `(0, 1]`; the routine does not rescale `dir`. An optional `fold` supplies `0.5*dot_product(F(xold), F(xold))` to avoid reevaluating the initial residual. Check for a root before calling. The caller must ensure the Newton-step and `fold` assumptions hold; do not use this shortcut for inexact Newton–Krylov or quasi-Newton directions.
@@ -52,7 +56,8 @@ These are local methods: starting points, smoothness, scaling, and tolerances af
 | `brent_solver` | Bracket-preserving combination of bisection, secant steps, and inverse quadratic interpolation; no derivative required. | First choice for a continuous scalar function with a known sign-changing bracket. |
 | `newton_1var_solver` | Safeguarded scalar Newton iteration within a root bracket; uses an analytic derivative or finite differences. | Use for smooth scalar equations when derivative information is reliable; prefer Brent when derivatives are unreliable or expensive. |
 | `newton_solver` | Solves the linearized square system using a freshly evaluated Jacobian each iteration; optional backtracking line search, enabled by default. | First choice for smooth square systems, especially with AD or an analytic Jacobian and a reasonable starting point. |
-| `sparse_newton_solver` | Evaluates a user-supplied CSR Jacobian and solves each Newton system with ILUT-preconditioned GMRES; optional backtracking line search, enabled by default. | Use for square systems with a sparse Jacobian that can be assembled by the application. Convergence depends on scaling and the effectiveness of ILUT. |
+| `sparse_newton_solver` | Evaluates a user-supplied CSR Jacobian and solves each Newton system with a configurable linear solver (ILUT-preconditioned GMRES by default); optional backtracking line search, enabled by default. | Use for square systems with a sparse Jacobian that can be assembled by the application. Convergence depends on scaling and the selected linear solver. |
+| `jfnk_solver` | Matrix-free inexact Newton with restarted GMRES, adaptive forcing, optional right preconditioning and backtracking. | Use for square systems where JVPs are available or Jacobian assembly is undesirable. Effective preconditioning is often essential for large systems. |
 | `quasi_newton_solver` | Broyden rank-one Jacobian updates with periodic/restarted Jacobian evaluations and optional backtracking, enabled by default. | Use when repeated Jacobian evaluations are costly. Tune `set_jacobian_interval`; prefer Newton when the approximation becomes unreliable. |
 | `continuation_solver` | Selectable fixed-parameter or pseudo-arclength continuation with a damped Newton corrector. The default homotopy is $H(x,\lambda)=(1-\lambda)(x-x_0)+\lambda F(x)$; its derivatives use `vecfcn_helper`. | Use fixed-parameter mode for well-behaved paths. Enable pseudo-arclength with `set_use_pseudo_arclength(.true.)` to follow regular folds where lambda reverses direction. It does not guarantee passage through singular branch points or selection of a desired branch. |
 | `least_squares_solver` | Levenberg-Marquardt method with damping and variable scaling. | First choice for unconstrained data fitting or overdetermined systems; also useful when a square system needs a least-squares approach. |
@@ -182,7 +187,7 @@ The simple wrappers cover scalar root-finding (`solve_brent`, `solve_newton_1var
 
 ## Sparse Newton Solver
 
-`sparse_newton_solver` solves nonempty square systems `F(x) = 0` using an assembled CSR Jacobian. Import it from `nonlin_sparse_solve`; it is not re-exported by `nonlin`. Register the residual and a `sparsejacobianfcn` callback on a `vecfcn_helper`. Calling `set_sparse_jacobian` with an associated procedure pointer enables sparse mode. Dense AD and finite-difference Jacobians are not converted to CSR for this solver.
+`sparse_newton_solver` solves nonempty square systems `F(x) = 0` using an assembled CSR Jacobian. Import it from `nonlin_sparse_solve` or `nonlin`. Register the residual and a `sparsejacobianfcn` callback on a `vecfcn_helper`. Calling `set_sparse_jacobian` with an associated procedure pointer enables sparse mode. Dense AD and finite-difference Jacobians are not converted to CSR for this solver.
 
 The callback must return a valid `linalg` `csr_matrix`: one-based row pointers and column indices, no duplicate columns within a row, and finite values. For example:
 
@@ -233,9 +238,103 @@ contains
 end program
 ```
 
-The solver rebuilds an ILUT preconditioner at each iteration and uses GMRES for the linear correction; it is not matrix-free. Its current linear tolerance and iteration budget are fixed internally. The line search uses `F**T*(J*p)`, appropriate for the inexact GMRES step. Use `set_use_line_search`, `set_fcn_tolerance`, `set_var_tolerance`, and `set_max_fcn_evals` to configure the nonlinear solve.
+By default, the solver rebuilds an ILUT preconditioner at each iteration and uses GMRES for the linear correction; it is not matrix-free. The default GMRES iteration budget is fixed internally. The line search uses `F**T*(J*p)`, appropriate for an inexact step. Use `set_use_line_search`, `set_fcn_tolerance`, `set_var_tolerance`, and `set_max_fcn_evals` to configure the nonlinear solve.
 
-Inspect both the residual and `iteration_behavior`: convergence on a small change in `x` does not necessarily mean a small residual. Factorization, linear-solve, nonfinite-value, and evaluation-budget failures return NaN residuals. Invalid setup, such as a missing callback or non-square system, terminates with an error. Finite residuals whose squared norm overflows are reported as a failure; scale the problem when necessary.
+Adaptive inexact Newton is opt-in:
+
+```fortran
+call solver%set_use_adaptive_forcing(.true.)
+! Optional: initial, minimum, and maximum relative linear tolerances.
+call solver%set_forcing_parameters(0.1d0, sqrt(epsilon(1.0d0)), 0.9d0)
+```
+
+By default the initial tolerance is `0.1`, bounded by `sqrt(epsilon(1.0d0))` and `0.9`. After an accepted step, the next tolerance is `0.9 * (norm2(F_new) / norm2(F_old))**1.5`, clipped to those bounds. The parameters must be finite and satisfy `0 < minimum <= initial <= maximum < 1`. Forcing history is reset on each call to `solve`. With adaptive forcing enabled, a small step without residual convergence is treated as stagnation: the residual is returned as NaN and convergence flags are false. Without it, the existing small-step convergence behavior is retained.
+
+To supply a different linear solver, extend `sparse_linear_solver`, implement its deferred `solve` binding, and pass an instance to `solver%set_linear_solver(custom)`. The binding has the following interface, with `this` declared as the extending type:
+
+```fortran
+subroutine solve(this, a, b, x, tol, flag)
+    class(my_sparse_solver), intent(inout) :: this
+    type(csr_matrix), intent(in) :: a
+    real(real64), intent(in), dimension(:) :: b
+    real(real64), intent(out), dimension(:) :: x
+    real(real64), intent(in) :: tol
+    integer, intent(out) :: flag
+    ! Compute x and set flag.
+end subroutine
+```
+
+`a` is the current valid square CSR Jacobian, and `b` is the right-hand side. On success, return `flag = 0` and a finite solution satisfying `norm2(matmul(a, x) - b) <= tol * norm2(b)` (where `matmul` denotes the CSR matrix-vector product); return a nonzero flag on failure. The matrix, its sparsity pattern, and its dimension can change between calls, so cached factors must be refreshed when needed. The solver can retain its own workspace in `this`. Sparse Newton passes `tol = sqrt(epsilon(1.0d0))` by default, or the current forcing tolerance when adaptive forcing is enabled, and independently checks the true residual before accepting a step.
+
+`set_linear_solver` stores a copy; later changes to the original object do not change that copy, except through any pointer components that retain their normal Fortran association semantics. The stored instance persists across iterations and calls to `solve`. `get_linear_solver` returns a copy, including retained state, and `set_default_linear_solver` restores a fresh GMRES solver. A solver is created lazily if none has been set.
+
+Inspect both the residual and `iteration_behavior`: in fixed mode, convergence on a small change in `x` does not necessarily mean a small residual. Factorization, linear-solve, nonfinite-value, and evaluation-budget failures return NaN residuals. Invalid setup, such as a missing callback or non-square system, terminates with an error. Finite residuals whose squared norm overflows are reported as a failure; scale the problem when necessary. The default `sparse_gmres_solver` exposes the most recent GMRES diagnostics through `get_last_solve_info`.
+
+## Jacobian-Free Newton--Krylov
+
+`jfnk_solver` solves nonempty square systems without constructing a Jacobian.
+Register the residual on `vecfcn_helper` as usual. JVP selection is user JVP,
+then AD through a registered `set_auto_fcn` function, then forward differences
+of a real-valued residual. Full dense and CSR Jacobian callbacks are not used
+by this solver. A user JVP can be registered as follows:
+
+```fortran
+procedure(jacobian_vector_fcn), pointer :: product
+product => my_jvp
+call equations%set_jacobian_vector(product)
+```
+
+The callback interface is:
+
+```fortran
+subroutine my_jvp(x, v, jv, flag, args)
+    use iso_fortran_env, only : real64
+    real(real64), intent(in) :: x(:), v(:)
+    real(real64), intent(out) :: jv(:)
+    integer, intent(out) :: flag
+    class(*), intent(in), optional :: args
+    ! Set jv to J(x)*v and flag to zero, or return a nonzero failure flag.
+end subroutine
+```
+
+The AD path uses `autodiff`'s direct JVP with the helper's reusable workspace.
+The helper thread count controls parallel *dense Jacobian columns*, not one
+AD JVP; the residual callback may implement its own parallelism. A helper's
+workspace cannot be shared concurrently between solves. The FD product uses a
+scaled forward difference; it is approximate and not exactly linear, so GMRES
+residual and line-search slope checks are approximate in that mode. Neither FD
+nor AD removes the need for smooth, consistently implemented callbacks.
+
+GMRES is unpreconditioned by default. To provide a fixed right approximate
+inverse, extend `jfnk_preconditioner` and implement `prepare(this, x, f, flag,
+args)`, `size(this, dim)`, and `apply(this, x, y)`. `prepare` is called at
+each nonlinear iterate; `apply` must compute the same linear map throughout
+that GMRES solve. Return nonzero from `prepare` on failure and nonfinite output
+from `apply` if application fails. `set_preconditioner` stores a copy,
+`get_preconditioner` returns a copy, and `clear_preconditioner` restores
+unpreconditioned GMRES. Pointer components retain normal Fortran association
+semantics. Preconditioner setup and user JVP internals are responsible for
+their own evaluation accounting.
+
+`set_krylov_parameters(restart, max_products)` sets the basis length and
+per-linear-solve GMRES product budget (defaults 30 and 300; restart is capped
+to `max(2,N)`). The GMRES final residual check and the nonlinear slope check
+perform additional products outside that backend budget.
+`set_forcing_parameters(initial, minimum, maximum)`
+sets adaptive tolerances (defaults 0.1, 1e-5, 0.9). After each accepted step,
+the next tolerance is `0.9*(norm2(F_new)/norm2(F_old))**1.5`, clipped to the
+bounds. The lower bound can be adjusted for product accuracy; an
+overly demanding tolerance, especially with FD, can cause a linear-solve
+failure rather than a false success.
+
+`iteration_behavior%fcn_count` and the function-evaluation limit include AD
+and FD JVP residual calls as well as ordinary residual and line-search calls;
+they exclude work hidden inside user JVPs and preconditioners.
+`get_last_solve_info(info, products, status)` returns the last GMRES
+diagnostics, total JVP applications and nonlinear failure status. A small step
+without residual convergence, a failed product or linear solve, and budget
+exhaustion return NaN residuals and false convergence flags. Check residual
+convergence and scale difficult problems appropriately.
 
 ## Example 1: Quasi-Newton System Solve
 

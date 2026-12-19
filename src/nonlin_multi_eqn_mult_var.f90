@@ -24,6 +24,7 @@ module nonlin_multi_eqn_mult_var
     use iso_fortran_env
     use nonlin_types
     use nonlin_error_handling
+    use ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan
     use autodiff
     use linalg, only : csr_matrix
     implicit none
@@ -31,6 +32,7 @@ module nonlin_multi_eqn_mult_var
     public :: vecfcn
     public :: jacobianfcn
     public :: sparsejacobianfcn
+    public :: jacobian_vector_fcn
     public :: vecfcn_helper
     public :: equation_solver
     public :: nonlin_solver
@@ -75,6 +77,21 @@ module nonlin_multi_eqn_mult_var
                 !! An optional argument to allow the user to communicate with
                 !! the routine.
         end subroutine
+
+        subroutine jacobian_vector_fcn(x, v, jv, flag, args)
+            !! Evaluates the Jacobian-vector product at X without forming J.
+            import :: real64
+            real(real64), intent(in), dimension(:) :: x
+                !! Point with N elements.
+            real(real64), intent(in), dimension(:) :: v
+                !! Direction with N elements.
+            real(real64), intent(out), dimension(:) :: jv
+                !! Product with M elements, defined on success.
+            integer, intent(out) :: flag
+                !! Zero on success, nonzero on failure.
+            class(*), intent(in), optional :: args
+                !! Caller-owned context.
+        end subroutine
     end interface
 
     type vecfcn_helper
@@ -88,8 +105,8 @@ module nonlin_multi_eqn_mult_var
         procedure(vector_function), private, pointer, nopass :: m_autofcn => null()
             !! A pointer to an AD implementation of m_fcn that, if supplied, will be
             !! used in lieu of m_fcn, and will trigger an AD calculation of the gradient
-            !! unless m_jac is supplied.  The pecking order is user-defined Jacobian
-            !! as primary, AD Jacobian secondary, and the fallback is FD.
+            !! unless m_jac or m_jvp is supplied. Dense Jacobian precedence is
+            !! user Jacobian, user JVP, AD, then finite differences.
         procedure(jacobianfcn), private, pointer, nopass :: m_jac => null()
             !! A pointer to the jacobian routine - null if no routine is 
             !! supplied.
@@ -116,6 +133,8 @@ module nonlin_multi_eqn_mult_var
         procedure(sparsejacobianfcn), private, pointer, nopass :: m_sjac => null()
             !! A pointer to the sparse matrix Jacobian routine - null if no
             !! routine is supplied.
+        procedure(jacobian_vector_fcn), private, pointer, nopass :: m_jvp => null()
+            !! Optional user-supplied Jacobian-vector product.
     contains
         procedure, public :: set_fcn => vfh_set_fcn
         procedure, public :: set_auto_fcn => vfh_set_auto_fcn
@@ -133,6 +152,10 @@ module nonlin_multi_eqn_mult_var
         procedure, public :: set_sparse_jacobian => vfh_set_sparse_jac
         procedure, public :: is_sparse_jacobian_defined => vfh_is_sparse_jac_defined
         procedure, public :: sparse_jacobian => vfh_sparse_jac
+        procedure, public :: set_jacobian_vector => vfh_set_jvp
+        procedure, public :: jacobian_vector => vfh_jvp
+        procedure, public :: has_automatic_function => vfh_has_auto_fcn
+        procedure, public :: has_jacobian_vector => vfh_has_jvp
     end type
 
     type, abstract :: equation_solver
@@ -265,6 +288,98 @@ contains
     end function
 
 ! ------------------------------------------------------------------------------
+    subroutine vfh_set_jvp(this, product)
+        !! Registers a user Jacobian-vector product; a null pointer clears it.
+        class(vecfcn_helper), intent(inout) :: this
+            !! Function helper.
+        procedure(jacobian_vector_fcn), pointer, intent(in) :: product
+            !! Product callback, taking priority over AD and finite differences.
+        this%m_jvp => product
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    pure logical function vfh_has_jvp(this) result(defined)
+        !! Returns whether a user Jacobian-vector product is registered.
+        class(vecfcn_helper), intent(in) :: this
+            !! Function helper.
+        defined = associated(this%m_jvp)
+    end function
+
+! ------------------------------------------------------------------------------
+    pure logical function vfh_has_auto_fcn(this) result(defined)
+        !! Returns whether an AD-compatible function is registered.
+        class(vecfcn_helper), intent(in) :: this
+            !! Function helper.
+        defined = associated(this%m_autofcn)
+    end function
+
+! ------------------------------------------------------------------------------
+    subroutine vfh_jvp(this, x, v, fv, product, flag, args, fcn_count)
+        !! Computes J(X)*V using a user product, AD, or forward differences,
+        !! in that order. FV must be the current residual at X. A nonzero
+        !! FLAG reports a callback failure or an unusable finite difference.
+        !! The AD workspace is reused; a helper must not be used concurrently.
+        class(vecfcn_helper), intent(inout) :: this
+            !! Function helper and retained AD workspace.
+        real(real64), intent(in), dimension(:) :: x
+            !! Point at which the derivative is evaluated.
+        real(real64), intent(in), dimension(:) :: v
+            !! Direction vector.
+        real(real64), intent(in), dimension(:) :: fv
+            !! Residual evaluated at X.
+        real(real64), intent(out), dimension(:) :: product
+            !! Product, defined only when FLAG is zero.
+        integer, intent(out) :: flag
+            !! Zero on success, otherwise a nonzero error.
+        class(*), intent(in), optional :: args
+            !! Context forwarded to the function or product callback.
+        integer, intent(out), optional :: fcn_count
+            !! Residual callback invocations performed by this operation.
+            !! Work performed inside a user JVP is not counted.
+        real(real64), allocatable :: trial(:), ftrial(:)
+        real(real64) :: vnorm, xnorm, delta, scale
+
+        if (size(x) /= this%m_nvar .or. size(v) /= this%m_nvar .or. &
+            size(fv) /= this%m_nfcn .or. size(product) /= this%m_nfcn) &
+            error stop NL_ARRAY_SIZE_ERROR
+        if (.not.this%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
+        flag = NL_INVALID_OPERATION_ERROR
+        if (present(fcn_count)) fcn_count = 0
+        if (.not.all(ieee_is_finite(x)) .or. &
+            .not.all(ieee_is_finite(v)) .or. &
+            .not.all(ieee_is_finite(fv))) return
+        if (all(v == 0.0d0)) then
+            product = 0.0d0
+        else if (associated(this%m_jvp)) then
+            call this%m_jvp(x, v, product, flag, args)
+            if (flag /= 0) return
+        else if (associated(this%m_autofcn)) then
+            if (present(fcn_count)) fcn_count = 1
+            call jvp(this%m_autofcn, x, v, product, this%m_workspace, args)
+        else
+            vnorm = norm2(v)
+            xnorm = norm2(x)
+            if (.not.ieee_is_finite(vnorm) .or. vnorm == 0.0d0 .or. &
+                .not.ieee_is_finite(xnorm)) return
+            delta = sqrt(epsilon(1.0d0)) * max(1.0d0, xnorm)
+            scale = vnorm / delta
+            if (.not.ieee_is_finite(scale) .or. scale == 0.0d0) return
+            allocate(trial(size(x)), ftrial(size(fv)))
+            trial = x + delta * (v / vnorm)
+            if (.not.all(ieee_is_finite(trial)) .or. all(trial == x)) return
+            if (present(fcn_count)) fcn_count = 1
+            call this%fcn(trial, ftrial, args)
+            if (.not.all(ieee_is_finite(ftrial))) return
+            product = (ftrial - fv) * scale
+        end if
+        if (.not.all(ieee_is_finite(product))) then
+            flag = NL_INVALID_OPERATION_ERROR
+            return
+        end if
+        flag = NL_NO_ERROR
+    end subroutine
+
+! ------------------------------------------------------------------------------
     subroutine vfh_fcn(this, x, f, args)
         !! Executes the routine containing the system of equations to
         !! solve.  No action is taken if the pointer to the subroutine has not
@@ -299,8 +414,10 @@ contains
 ! ------------------------------------------------------------------------------
     subroutine vfh_jac_fcn(this, x, jac, fv, args)
         !! Executes the routine containing the Jacobian matrix if
-        !! supplied.  Otherwise, uses AD when an AD-compatible function is
-        !! registered, falling back to finite differences.
+        !! supplied. Otherwise, assembles columns from a registered JVP, uses
+        !! AD, or falls back to finite differences, in that order. A nonzero
+        !! JVP callback status returns a NaN matrix. With multiple threads the
+        !! JVP callback and caller context must be safe for concurrent calls.
 !$ use omp_lib, only : omp_get_thread_num
         class(vecfcn_helper), intent(inout) :: this
             !! The [[vecfcn_helper]] object.
@@ -322,7 +439,9 @@ contains
 
         ! Local Variables
         integer :: j, m, n, flag, nt, tid
+        integer, allocatable :: jvp_status(:)
         real(real64) :: eps, epsmch, h, temp
+        real(real64), allocatable :: directions(:,:)
 
         ! Initialization
         m = this%get_equation_count()
@@ -343,6 +462,33 @@ contains
         if (associated(this%m_jac)) then
             ! Call the user-defined Jacobian routine
             call this%m_jac(x, jac, args)
+        else if (associated(this%m_jvp)) then
+            allocate(directions(n, nt), jvp_status(n))
+            directions = 0.0d0
+            jvp_status = 0
+            if (nt == 1) then
+                do j = 1, n
+                    directions(j,1) = 1.0d0
+                    call this%m_jvp(x, directions(:,1), jac(:,j), &
+                        jvp_status(j), args)
+                    directions(j,1) = 0.0d0
+                end do
+            else
+!$omp parallel num_threads(nt) default(shared) private(j, tid)
+                tid = 1
+!$              tid = omp_get_thread_num() + 1
+!$omp do schedule(static)
+                do j = 1, n
+                    directions(j,tid) = 1.0d0
+                    call this%m_jvp(x, directions(:,tid), jac(:,j), &
+                        jvp_status(j), args)
+                    directions(j,tid) = 0.0d0
+                end do
+!$omp end do
+!$omp end parallel
+            end if
+            if (any(jvp_status /= 0)) &
+                jac = ieee_value(0.0d0, ieee_quiet_nan)
         else if (associated(this%m_autofcn)) then
             ! Compute the Jacobian via AD
             if (.not.this%m_workspace%validate_size(size(x), size(jac, 1), &
