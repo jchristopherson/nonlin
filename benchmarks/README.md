@@ -1,8 +1,9 @@
 # Benchmarks
 
-The benchmarks are optional standalone programs. The first measures
-`sparse_newton_solver` with its default ILUT-preconditioned GMRES solver.
-Results are exploratory, not general rankings of compilers or algorithms.
+The benchmarks are optional standalone programs. They cover sparse Newton,
+dense Newton and quasi-Newton, unconstrained and constrained least squares,
+and fixed-parameter and pseudo-arclength continuation. Results are
+exploratory, not general rankings of compilers or algorithms.
 
 ## Build and run
 
@@ -14,12 +15,14 @@ separate build directory for each compiler. The existing presets select
 cmake --preset gfortran-benchmark -DBUILD_TESTING=OFF `
   -DBUILD_NONLIN_EXAMPLES=OFF -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF `
   -DBLA_VENDOR=Intel10_64_dyn
-cmake --build build\gfortran-benchmark --target sparse_newton_benchmark
+cmake --build build\gfortran-benchmark --target sparse_newton_benchmark `
+  dense_solver_benchmark
 
 cmake --preset ifx-benchmark -DBUILD_TESTING=OFF `
   -DBUILD_NONLIN_EXAMPLES=OFF -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF `
   -DBLA_VENDOR=Intel10_64_dyn
-cmake --build build\ifx-benchmark --target sparse_newton_benchmark
+cmake --build build\ifx-benchmark --target sparse_newton_benchmark `
+  dense_solver_benchmark
 ```
 
 For IFX on Windows, initialize both the Visual Studio and oneAPI environments
@@ -56,10 +59,13 @@ timer and wrapper overhead; use profile mode to identify broad cost centers,
 not for the compiler timing comparison.
 
 When both `BUILD_TESTING` and `BUILD_NONLIN_BENCHMARKS` are enabled, run the
-benchmark smoke tests with `ctest --test-dir <build-dir> --output-on-failure
--R "^benchmark_sparse_newton_"`.
+benchmark smoke tests with:
 
-## Workloads and measurement
+```powershell
+ctest --test-dir build\gfortran-debug-static --output-on-failure -R "^benchmark_"
+```
+
+## Sparse Newton workloads and measurement
 
 The manufactured problem has solution `x = 1` and residual
 
@@ -91,7 +97,7 @@ OpenMP wall clock. Run multiple independent processes in interleaved compiler
 order; do not time compilers concurrently. Record dependencies, optimization
 flags, thread settings, iteration counts and accuracy alongside timings.
 
-## Initial compiler comparison
+## Sparse Newton compiler comparison
 
 Measured on Windows 10 22H2, Intel Core i7-4790K (four cores,
 eight logical processors). NONLIN was revision `6fc1844` plus this benchmark
@@ -118,7 +124,7 @@ and six Jacobian evaluations per solve for all three workloads. The IFX
 40-by-40 range in particular is noisy. These results do not isolate compiler
 code generation from allocator, runtime or library effects.
 
-## Profile observations
+## Sparse Newton profile observations
 
 One separate instrumented process per compiler ran `grid 80 10 1`. The
 timings below are summed over the ten measured solves; they exclude warm-up
@@ -162,3 +168,176 @@ vtune -report hotspots -result-dir build\vtune-my-run -group-by function
 
 Use a new result directory for each collection. VTune is optional; the
 instrumented benchmark mode does not require it.
+
+## Dense nonlinear and least-squares benchmarks
+
+The dense benchmark uses `[solver [size [repetitions [jacobian [problem]]]]]`,
+defaulting to `newton 64 10 analytic root`. Solvers are `newton`, `quasi`,
+`least`, `constrained`, `continuation`, and `pseudo` (pseudo-arclength
+continuation). The size is 2--512 and repetitions 1--100000. Jacobian modes
+are `analytic`, `fd`, and `ad`. The `active` problem is available only for
+`constrained`; all solvers support `root`.
+
+Use the same thread settings as above, and change the executable and arguments:
+
+```powershell
+$bin = ".\build\gfortran-benchmark\benchmarks\dense_solver_benchmark.exe"
+foreach ($solver in "newton", "quasi", "least", "constrained", `
+    "continuation", "pseudo") {
+  foreach ($jacobian in "analytic", "fd", "ad") {
+    & $bin $solver 128 8 $jacobian root
+  }
+}
+& $bin constrained 16 50 analytic active
+```
+
+In all modes the same smooth, coupled manufactured system is used:
+
+```
+F_i = (x_i - 1) + 0.2 * (x_i**2 - 1)
+      + (0.1 / N) * sum_j(x_j - 1)
+```
+
+The least-squares solvers use `2N` residuals by appending
+`0.5 * (x_i**2 - 1)`; the other solvers use the `N` square residuals.
+The starting vector is `0.3 + 0.3*mod(i,17)/16`, using one-based `i`.
+The known root is `x_i=1`. The constrained root problem has bounds `[0,2]`,
+so the root is interior. The active problem instead imposes `[0,0.8]`.
+Its known minimum is `x_i=0.8`: on that box all residuals are nonpositive
+and each increases with every variable on which it depends. Its nonzero
+maximum residual is `0.292`; a zero residual is not the correct success
+criterion. All bounds are active at the optimum.
+
+Before timing, the program compares both the selected and analytical Jacobian
+against a centered directional difference at `x=0.5`. The directional error
+limit is `1e-7` for analytic/AD and `1e-4` for FD; FD uses a smaller
+perturbation in the solver and can accumulate roundoff in the dense coupling.
+One warm-up precedes repeated solves on the same solver object. Resetting the
+guess and independent result checks are outside the timed interval. Each solve
+must report convergence, return finite values, and match the known solution
+within `1e-6`. Root cases must have maximum checked residual at most `1e-8`.
+The active case additionally checks bounds and the infinity norm of the
+projected gradient `x - projection(x - J^T F)` at most `1e-6`. All cases
+compare the returned residual with an independent evaluation.
+
+AD mode registers a dual callback and uses it for **both** residual values
+and Jacobians; FD and analytic modes use the ordinary real callback. This is
+the library's callback selection behavior, so AD-versus-FD timings also
+include their different residual-evaluation costs. Actual real, dual, and
+analytic-Jacobian callback counts are reported separately from the solver's
+iteration statistics. In particular, solver-reported function counts need not
+include every finite-difference or AD evaluation.
+
+### Dense compiler results
+
+Measured on the same machine and toolchains as the sparse comparison above,
+using NONLIN `acbef37` plus this harness and the same LINALG, autodiff,
+ARPACK and oneMKL revisions. `RelWithDebInfo` used GNU `-O2 -g` and IFX
+`/O2 /debug:full`; static libraries, IPO disabled, one OpenMP and one
+sequential MKL thread. IFX emitted an existing warning that `/qopenmp` was
+ignored; its compile also included `/Qopenmp` and `-Qiopenmp`. Compiler
+defaults and different runtime implementations remain part of the comparison.
+
+Each root case has 128 unknowns and, for least squares, 256 residuals. Every
+entry is the median of three process means, each averaging eight timed solves
+after a warm-up, interleaved GNU/IFX, IFX/GNU, GNU/IFX. Units are milliseconds
+per solve. Shared-machine noise is significant: for example GNU pseudo/FD
+ranged from 35.269 to 40.856 ms. These are not universal rankings.
+
+| Solver | GNU analytic | GNU FD | GNU AD | IFX analytic | IFX FD | IFX AD |
+|---|---:|---:|---:|---:|---:|---:|
+| Newton | 0.720 | 1.143 | 1.799 | 1.113 | 1.280 | 3.314 |
+| Quasi-Newton | 2.184 | 1.991 | 2.266 | 2.212 | 2.273 | 3.302 |
+| Least squares | 14.296 | 14.944 | 16.873 | 10.891 | 10.878 | 15.878 |
+| Constrained, interior | 5.212 | 5.762 | 7.746 | 5.677 | 5.612 | 12.294 |
+| Continuation, fixed | 6.044 | 7.062 | 10.111 | 6.700 | 6.910 | 15.730 |
+| Continuation, pseudo | 30.304 | 35.439 | 52.396 | 33.670 | 35.679 | 75.577 |
+
+Across both compilers and all derivative modes, the largest checked root
+residual was `4.889e-10` (pseudo/FD IFX) and largest solution error was
+`3.309e-10`. Each solve used 4 Newton iterations, 7 quasi-Newton iterations,
+6 least-squares iterations, 8 constrained iterations, 15 fixed-continuation
+iterations or 38 pseudo-continuation iterations. Their reported Jacobian
+counts were respectively 4, 2, 6, 7, 15 and 72. Least-squares analytic and
+FD runs reported 6 residual evaluations per GNU solve versus 7 for IFX;
+other modes can have different underlying callback counts. For example, on
+the fixed continuation problem, FD invoked the real callback 1965 times and
+AD invoked the dual callback 1950 times per solve, versus the 30 residual
+evaluations reported by the solver.
+
+For the **16-variable active-bound case**, three interleaved process runs
+averaged 50 solves each. Median milliseconds were:
+
+| Jacobian | GNU | IFX |
+|---|---:|---:|
+| Analytic | 0.142 | 0.173 |
+| FD | 0.175 | 0.207 |
+| AD | 0.274 | 0.467 |
+
+All six combinations reached the upper bound with projected gradient zero
+and maximum residual `0.292`, taking 19 iterations per solve. GNU analytic
+ranged from 0.141 to 0.259 ms; these short measurements are noisy.
+
+**Correctness limitation:** On the same active-bound problem with 128 variables
+and the analytical Jacobian, the current constrained solver reports
+`converge_on_fcn` before reaching the known optimum. GNU returned a solution
+range `[0.57535, 0.8]` with maximum error and projected-gradient norm about
+`0.22465`; IFX returned `[0.59507, 0.8]`, both about `0.20493`. The harness
+rejects these results rather than reporting timings. This is a separate
+correctness issue, not a performance result; it also reproduced at 32 and 64
+variables. Reproduce with:
+
+```powershell
+& $bin constrained 128 1 analytic active
+```
+
+### Dense profile observations and opportunities
+
+VTune 2026.7 user-mode software sampling was run separately on each compiler
+with 128 variables and an analytical Jacobian. Each process included
+initialization, one warm-up and the stated number of measured solves; samples
+are self CPU times, not percentages of the solver-only wall-time benchmark.
+VTune lacked some system/MKL debug symbols and hardware-counter permissions;
+inlining, stripped symbols and short samples limit attribution. These runs
+used the same solve path before the final additional post-solve checks.
+
+| Solver | Solves | GNU selected self CPU time | IFX selected self CPU time |
+|---|---:|---|---|
+| Newton | 4000 | `dgetrf` 1.526 s; LU wrapper 0.308 s | `dgetrf` 1.455 s; floating-point classification 0.874 s |
+| Quasi-Newton | 1800 | `dgeqrf` 0.791 s; `dorgqr` 0.569 s | `dgeqrf` 1.201 s; `dorgqr` 0.567 s |
+| Least squares | 250 | `lmfactor` 3.544 s | `lmfactor` 2.654 s |
+| Constrained | 650 | `dgeqrf` 2.235 s | `dgeqrf` 2.693 s |
+| Continuation, fixed | 500 | `dgelsy` 2.935 s | `dgelsy` 3.252 s |
+| Continuation, pseudo | 100 | `dgelsy` 3.119 s | `dgelsy` 3.353 s |
+
+Promising follow-up experiments, subject to accuracy and stability testing:
+
+- Investigate the unblocked pivoted QR in `lmfactor`; compare a suitable
+  pivoted LAPACK QR implementation while preserving MINPACK's factor,
+  permutation, and scaling semantics. It dominates the sampled least-squares
+  workload, but its relative cost may differ for other matrix shapes.
+- Examine repeated QR formation/updates in quasi-Newton and constrained
+  solves and repeated `dgelsy` factorizations in both continuation modes.
+  Fewer factorizations or reuse may change rank handling or convergence.
+- IFX samples include time in floating-point classification for Newton and
+  quasi-Newton. Investigate call sites and vectorization before considering
+  changes; do not remove finite-value checks based on this profile alone.
+- For fixed continuation with FD (300 solves), GNU sampled `dgelsy` 1.861 s,
+  the real residual callback 0.201 s, and the Jacobian helper 0.169 s.
+  With AD, GNU sampled `dgelsy` 1.729 s and multiple dual operations.
+  IFX AD sampled `dgelsy` 1.932 s and a math-library power routine 1.216 s.
+  These reflect this callback's arithmetic as well as AD implementation;
+  investigate dual-operation cost and compiler specialization on other models.
+
+For example, profile fixed continuation with AD using:
+
+```powershell
+vtune -collect hotspots -knob sampling-mode=sw `
+  -knob enable-stack-collection=true -result-dir build\vtune-dense-example -- `
+  .\build\gfortran-benchmark\benchmarks\dense_solver_benchmark.exe `
+  continuation 128 300 ad root
+vtune -report hotspots -result-dir build\vtune-dense-example -group-by function
+```
+
+These are investigation candidates, not demonstrated optimizations. No solver
+implementation was changed for the benchmark.
