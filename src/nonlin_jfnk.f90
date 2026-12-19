@@ -325,7 +325,7 @@ contains
         class(*), optional, target, intent(in) :: args
             !! Optional context accessible to callbacks during this call.
         type(jvp_context), target :: context
-        type(jvp_operator), target :: op
+        type(jvp_operator) :: op
         type(iteration_behavior) :: lib
         class(line_search), allocatable :: ls
         real(real64), allocatable :: direction(:), jdir(:), xold(:)
