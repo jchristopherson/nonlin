@@ -19,11 +19,11 @@ jobs:
         include:
           - os: ubuntu-latest
             compiler: gcc
-            version: '14'
+            version: '15'
             shared: false
           - os: ubuntu-latest
             compiler: gcc
-            version: '14'
+            version: '15'
             shared: true
           - os: ubuntu-latest
             compiler: gcc
@@ -40,14 +40,6 @@ jobs:
           - os: ubuntu-latest
             compiler: intel
             version: '2026.0'
-            shared: true
-          - os: macos-latest
-            compiler: gcc
-            version: '14'
-            shared: false
-          - os: macos-latest
-            compiler: gcc
-            version: '14'
             shared: true
           - os: windows-latest
             compiler: gcc
@@ -87,12 +79,6 @@ jobs:
         run: |
           Add-Content $env:GITHUB_PATH "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin"
 
-      - name: Show Fortran compiler version
-        run: ${{ env.FC }} --version
-        env:
-          FC: ${{ runner.os == 'Windows' && 'gfortran' || steps.setup-fortran.outputs.fc }}
-          CC: ${{ runner.os == 'Windows' && 'gcc' || steps.setup-fortran.outputs.cc }}
-
       - name: Install BLAS/LAPACK dependencies
         if: runner.os != 'Windows'
         shell: bash
@@ -104,6 +90,11 @@ jobs:
             brew update
             brew install openblas
           fi
+
+      - name: Show Fortran compiler version
+        run: ${{ env.FC }} --version
+        env:
+          FC: ${{ runner.os == 'Windows' && 'gfortran' || (runner.os == 'macOS' && matrix.compiler == 'gcc' && format('gfortran-{0}', matrix.version)) || steps.setup-fortran.outputs.fc }}
 
       - name: Configure CMake
         shell: bash
@@ -126,8 +117,8 @@ jobs:
           fi
           cmake "${CMAKE_OPTIONS[@]}"
         env:
-          FC: ${{ runner.os == 'Windows' && 'gfortran' || steps.setup-fortran.outputs.fc }}
-          CC: ${{ runner.os == 'Windows' && 'gcc' || steps.setup-fortran.outputs.cc }}
+          FC: ${{ runner.os == 'Windows' && 'gfortran' || (runner.os == 'macOS' && matrix.compiler == 'gcc' && format('gfortran-{0}', matrix.version)) || steps.setup-fortran.outputs.fc }}
+          CC: ${{ runner.os == 'Windows' && 'gcc' || (runner.os == 'macOS' && matrix.compiler == 'gcc' && format('gcc-{0}', matrix.version)) || steps.setup-fortran.outputs.cc }}
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
 
       - name: Build with CMake
@@ -179,6 +170,6 @@ jobs:
           cmake "${CMAKE_OPTIONS[@]}"
           cmake --build consumer/build
         env:
-          FC: ${{ runner.os == 'Windows' && 'gfortran' || steps.setup-fortran.outputs.fc }}
-          CC: ${{ runner.os == 'Windows' && 'gcc' || steps.setup-fortran.outputs.cc }}
+          FC: ${{ runner.os == 'Windows' && 'gfortran' || (runner.os == 'macOS' && matrix.compiler == 'gcc' && format('gfortran-{0}', matrix.version)) || steps.setup-fortran.outputs.fc }}
+          CC: ${{ runner.os == 'Windows' && 'gcc' || (runner.os == 'macOS' && matrix.compiler == 'gcc' && format('gcc-{0}', matrix.version)) || steps.setup-fortran.outputs.cc }}
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}

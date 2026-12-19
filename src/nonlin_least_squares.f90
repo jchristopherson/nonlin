@@ -30,6 +30,7 @@ module nonlin_least_squares
     use nonlin_single_var, only : fcn1var_helper, fcn1var
     use nonlin_solve, only : brent_solver
     use linalg, only : qr_factor, solve_qr
+    use lapack, only : dgeqp3, dormqr
     use blas, only : dgemv, dgemm
     implicit none
     private
@@ -45,6 +46,9 @@ module nonlin_least_squares
         !! problems.  The update is obtained from the damped normal equations
         !! $$ (J^T J + \lambda I) \Delta x = -J^T r $$
         !! where \(r(x)\) is the residual vector and \(x_{k+1}=x_k+\Delta x\).
+        !! The Jacobian is factored by LAPACK using column-pivoted QR.
+        !! Rank decisions depend on the computed triangular factor; for
+        !! rank-deficient problems the returned solution need not be unique.
         real(real64), private :: m_factor = 100.0d0
             !! Initial step bounding factor
     contains
@@ -81,9 +85,17 @@ module nonlin_least_squares
         !! $$ p_{sd} = -\alpha g, \qquad g = J^T r, \qquad \alpha = \frac{\|g\|^2}{\|Jg\|^2} $$
         !! and a dogleg combination
         !! $$ p = p_{sd} + t \left( p_{gn} - p_{sd} \right) $$
-        !! with \(t\) chosen so that \(\|p\| = \Delta\).  If the trust-region step
+        !! with \(t\) chosen so that \(\|S p\| = \Delta\), where \(S\) is the
+        !! bound-dependent diagonal scaling matrix.  If the trust-region step
         !! is rejected, a backtracking line search is used to improve the
         !! step acceptance.
+        !!
+        !! Convergence requires the infinity norm of the projected gradient
+        !! \(x - P_{[x^L,x^U]}(x - J^T r)\), with each component divided by
+        !! \(\max(1, |x_i|)\), to be no greater than the gradient tolerance.
+        !! Small steps or reductions alone do not establish convergence.
+        !! The Jacobian is evaluated at the final point, including when the
+        !! function-evaluation limit is reached.
         real(real64), private :: m_delta = 1.0d0
             !! The damping parameter.
         real(real64), private :: m_scaling = 1.0d0
@@ -140,8 +152,10 @@ contains
 ! ------------------------------------------------------------------------------
     subroutine lss_solve(this, fcn, x, fvec, ib, args)
         !! Applies the Levenberg-Marquardt method to solve the nonlinear
-        !! least-squares problem.  This routines is based upon the MINPACK 
-        !! routine LMDIF.
+        !! least-squares problem.  This routine is based upon the MINPACK
+        !! routine LMDIF, with LAPACK used for the pivoted QR factorization.
+        !! Invalid dimensions or LAPACK workspace and argument errors
+        !! terminate execution with an error stop.
         class(least_squares_solver), intent(inout) :: this
             !! The [[least_squares_solver]] object.
         class(vecfcn_helper), intent(inout) :: fcn
@@ -171,18 +185,18 @@ contains
         real(real64), parameter :: half = 0.5d0
         real(real64), parameter :: p75 = 0.75d0
         real(real64), parameter :: one = 1.0d0
-        real(real64), parameter :: hndrd = 1.0d2
 
         ! Local Variables
         logical :: xcnvrg, fcnvrg, gcnvrg
         integer :: i, neqn, nvar, flag, neval, iter, j, l, maxeval, &
-            njac, lwork
+            njac, lwork, info
         integer, allocatable, dimension(:) :: jpvt
         real(real64) :: ftol, xtol, gtol, fac, eps, fnorm, par, xnorm, delta, &
             sm, temp, gnorm, pnorm, fnorm1, actred, temp1, temp2, prered, &
-            dirder, ratio
+            dirder, ratio, work_query(1)
         real(real64), allocatable, dimension(:,:) :: jac
-        real(real64), allocatable, dimension(:) :: diag, qtf, wa1, wa2, wa3, wa4
+        real(real64), allocatable, dimension(:) :: diag, qtf, wa1, wa2, wa3, &
+            wa4, tau, lapwork
 
         ! Initialization
         xcnvrg = .false.
@@ -205,6 +219,7 @@ contains
 
         ! Input Check
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
+        if (nvar <= 0 .or. neqn <= 0) error stop NL_INVALID_INPUT_ERROR
         if (nvar > neqn) error stop NL_UNDERDEFINED_PROBLEM_ERROR
         flag = 0
         if (size(x) /= nvar) then
@@ -223,8 +238,34 @@ contains
             wa1(nvar), &
             wa2(nvar), &
             wa3(nvar), &
-            wa4(neqn) &
+            wa4(neqn), &
+            tau(nvar) &
         )
+
+        ! Both routines share one workspace, queried once for this solve.
+        jac = zero
+        jpvt = 0
+        tau = zero
+        wa4 = zero
+        call dgeqp3(neqn, nvar, jac, neqn, jpvt, tau, work_query, -1, info)
+        if (info /= 0) error stop "DGEQP3 workspace query failed"
+        if (.not.ieee_is_finite(work_query(1))) &
+            error stop "Invalid DGEQP3 workspace size"
+        if (work_query(1) < one .or. &
+            work_query(1) > real(huge(lwork), real64)) &
+            error stop "Invalid DGEQP3 workspace size"
+        lwork = ceiling(work_query(1))
+        tau = zero
+        call dormqr('L', 'T', neqn, 1, nvar, jac, neqn, tau, wa4, &
+            neqn, work_query, -1, info)
+        if (info /= 0) error stop "DORMQR workspace query failed"
+        if (.not.ieee_is_finite(work_query(1))) &
+            error stop "Invalid DORMQR workspace size"
+        if (work_query(1) < one .or. &
+            work_query(1) > real(huge(lwork), real64)) &
+            error stop "Invalid DORMQR workspace size"
+        lwork = max(lwork, ceiling(work_query(1)))
+        allocate(lapwork(lwork))
 
         ! Evaluate the function at the starting point, and calculate its norm
         call fcn%fcn(x, fvec, args)
@@ -249,8 +290,15 @@ contains
                 exit
             end if
 
-            ! Compute the QR factorization of the Jacobian
-            call lmfactor(jac, .true., jpvt, wa1, wa2, wa3)
+            ! Preserve original-column norms for MINPACK scaling. A zero
+            ! input pivot array lets DGEQP3 pivot every column.
+            do j = 1, nvar
+                wa2(j) = norm2(jac(:,j))
+            end do
+            jpvt = 0
+            call dgeqp3(neqn, nvar, jac, neqn, jpvt, tau, lapwork, &
+                lwork, info)
+            if (info /= 0) error stop "DGEQP3 factorization failed"
 
             ! On the first iteration, scale the problem according to the norms
             ! of each of the columns of the initial Jacobian
@@ -265,20 +313,13 @@ contains
                 if (delta == zero) delta = fac
             end if
 
-            ! Form Q**T * FVEC, and store the first N components in QTF
+            ! LAPACK's reflectors differ from MINPACK's; apply them before
+            ! LMPAR overwrites the lower triangle. The upper triangle is R.
             wa4 = fvec
-            do j = 1, nvar
-                if (jac(j,j) /= zero) then
-                    sm = zero
-                    do i = j, neqn
-                        sm = sm + jac(i,j) * wa4(i)
-                    end do
-                    temp = -sm / jac(j,j)
-                    wa4(j:neqn) = wa4(j:neqn) + jac(j:neqn,j) * temp
-                end if ! LINE 120
-                jac(j,j) = wa1(j)
-                qtf(j) = wa4(j)
-            end do
+            call dormqr('L', 'T', neqn, 1, nvar, jac, neqn, tau, wa4, &
+                neqn, lapwork, lwork, info)
+            if (info /= 0) error stop "DORMQR transformation failed"
+            qtf = wa4(1:nvar)
 
             ! Compute the norm of the scaled gradient
             gnorm = zero
@@ -604,107 +645,6 @@ contains
     end subroutine
 
 ! ------------------------------------------------------------------------------
-    subroutine lmfactor(a, pivot, ipvt, rdiag, acnorm, wa)
-        !! Computes the QR factorization of an M-by-N matrix.
-        !!
-        !! This routines is based upon the MINPACK routine QRFAC.
-        real(real64), intent(inout), dimension(:,:) :: a
-            !! On input, the M-by-N matrix to factor.  On output, the strict 
-            !! upper triangular portion contains matrix R1 of the factorization,
-            !! the lower trapezoidal portion contains the factored form of Q1, 
-            !! and the diagonal contains the corresponding elementary reflector.
-        logical, intent(in) :: pivot
-            !! Set to true to utilize column pivoting; else, set to false for 
-            !! no pivoting.
-        integer, intent(out), dimension(:) :: ipvt
-            !! An N-element array that is used to contain the pivot indices 
-            !! unless pivot is set to false.  In such event, this array is
-            !! unused.
-        real(real64), intent(out), dimension(:) :: rdiag
-            !! An N-element array used to store the diagonal elements of the 
-            !! R1 matrix.
-        real(real64), intent(out), dimension(:) :: acnorm
-            !! An N-element array used to contain the norms of each column in 
-            !! the event column pivoting is used.  If pivoting is not used,
-            !! this array is unused.
-        real(real64), intent(out), dimension(:) :: wa
-            !! An N-element workspace array.
-
-        ! Parameters
-        real(real64), parameter :: zero = 0.0d0
-        real(real64), parameter :: p05 = 5.0d-2
-        real(real64), parameter :: one = 1.0d0
-
-        ! Local Variables
-        integer :: m, n, i, j, jp1, k, kmax, minmn
-        real(real64) :: ajnorm, epsmch, sm, temp
-
-        ! Initialization
-        m = size(a, 1)
-        n = size(a, 2)
-        minmn = min(m, n)
-        epsmch = epsilon(epsmch)
-
-        ! Compute the initial column norms, and initialize several arrays
-        do j = 1, n
-            acnorm(j) = norm2(a(:,j))
-            rdiag(j) = acnorm(j)
-            wa(j) = rdiag(j)
-            if (pivot) ipvt(j) = j
-        end do ! LINE 10
-
-        ! Reduce A to R with Householder transformations
-        do j = 1, minmn
-            if (pivot) then
-                ! Bring the column of largest norm into the pivot position
-                kmax = j
-                do k = j, n
-                    if (rdiag(k) > rdiag(kmax)) kmax = k
-                end do ! LINE 20
-                if (kmax /= j) then
-                    do i = 1, m
-                        temp = a(i,j)
-                        a(i,j) = a(i,kmax)
-                        a(i,kmax) = temp
-                    end do ! LINE 30
-                    rdiag(kmax) = rdiag(j)
-                    wa(kmax) = wa(j)
-                    k = ipvt(j)
-                    ipvt(j) = ipvt(kmax)
-                    ipvt(kmax) = k
-                end if
-            end if ! LINE 40
-
-            ! Compute the Householder transformation to reduce the J-th column
-            ! of A to a multiple of the J-th unit vector
-            ajnorm = norm2(a(j:m,j))
-            if (ajnorm /= zero) then
-                if (a(j,j) < zero) ajnorm = -ajnorm
-                a(j:m,j) = a(j:m,j) / ajnorm
-                a(j,j) = a(j,j) + one
-
-                ! Apply the transformation to the remaining columns and update
-                ! the norms
-                jp1 = j + 1
-                if (n >= jp1) then
-                    do k = jp1, n
-                        sm = dot_product(a(j:m,j), a(j:m,k))
-                        temp = sm / a(j,j)
-                        a(j:m,k) = a(j:m,k) - temp * a(j:m,j)
-                        if (.not.pivot .or. rdiag(k) == zero) cycle
-                        temp = a(j,k) / rdiag(k)
-                        rdiag(k) = rdiag(k) * sqrt(max(zero, one - temp**2))
-                        if (p05 * (rdiag(k) / wa(k))**2 > epsmch) cycle
-                        rdiag(k) = norm2(a(jp1:m,k))
-                        wa(k) = rdiag(k)
-                    end do ! LINE 90
-                end if
-            end if ! LINE 100
-            rdiag(j) = -ajnorm
-        end do ! LINE 110
-    end subroutine
-
-! ------------------------------------------------------------------------------
     subroutine lmsolve(r, ipvt, diag, qtb, x, sdiag, wa)
         !! Solves the QR factored system A*X = B, coupled with the diagonal 
         !! system D*X = 0 in the least-squares sense.
@@ -1005,7 +945,8 @@ contains
         real(real64), parameter :: ls_beta = 0.5d0
 
         ! Local Variables
-        logical :: converged, xcnvrg, fcnvrg, gcnvrg
+        logical :: converged, xcnvrg, fcnvrg, gcnvrg, accepted, trust_step
+        logical :: small_step, small_reduction
         integer :: k, neqn, nvar, neval, iter, njac, maxeval, flag
         real(real64) :: xnorm, fnorm, gnorm, factor, fnewnorm, ftol, gtol, &
             xtol, actred, prered, rho, delta, stepscale, dderiv
@@ -1018,6 +959,8 @@ contains
         xcnvrg = .false.
         fcnvrg = .false.
         gcnvrg = .false.
+        small_step = .false.
+        small_reduction = .false.
         neqn = fcn%get_equation_count()
         nvar = fcn%get_variable_count()
         neval = 0
@@ -1087,10 +1030,28 @@ contains
             njac = njac + 1
             if (.not.all(ieee_is_finite(jac))) exit outer
 
+            call dgemv('T', neqn, nvar, 1.0d0, jac, neqn, fvec, 1, &
+                0.0d0, g, 1)
+            if (.not.is_finite_array(g)) exit outer
+            gnorm = projected_gradient_norm(x, g, xl, xu)
+
             ! Print iteration status
             if (this%get_print_status()) then
                 call print_status(iter, neval, njac, xnorm, fnorm)
             end if
+
+            if (gnorm <= gtol) then
+                converged = .true.
+                if (small_step) then
+                    xcnvrg = .true.
+                else if (small_reduction) then
+                    fcnvrg = .true.
+                else
+                    gcnvrg = .true.
+                end if
+                exit outer
+            end if
+            if (neval >= maxeval) exit outer
 
             ! Compute the QR factorization of J
             call qr_factor(jac, tau = tau, qr = qr)
@@ -1103,8 +1064,8 @@ contains
                 prered)
             if (.not.all(ieee_is_finite(p)) .or. .not.all(ieee_is_finite(g))) exit outer
             xnorm = scaled_norm(p, s)
-            gnorm = norm2(g)
             xnew = x + p
+            call this%apply_limits(xnew)
 
             ! Update the residual
             call fcn%fcn(xnew, fnew, args)
@@ -1121,19 +1082,23 @@ contains
 
             ! Update the trust region radius
             if (rho < 0.25d0) then
-                delta = max(0.25d0, 1.0d-12)
+                delta = max(0.25d0 * delta, 1.0d-12)
             else if (rho > 0.75d0 .and. abs(xnorm - delta) < 1.0d-12 * delta) then
                 delta = min(2.0d0 * delta, delta_max)
             end if
 
             ! Accept the step?
+            accepted = .false.
+            trust_step = .false.
             if (rho > eta .and. fnewnorm <= fnorm) then
                 ! Accept the trust-region step
+                xnorm = scaled_norm(xnew - x, s)
                 x = xnew
-                call this%apply_limits(x)
                 fvec = fnew
                 fnorm = fnewnorm
                 iter = iter + 1
+                accepted = .true.
+                trust_step = .true.
             else
                 ! Try an Armijo backtracking step along p
                 dderiv = dot_product(g, p)
@@ -1151,13 +1116,15 @@ contains
                         fnewnorm = norm2(fnew)
                         if (fnewnorm <= fnorm + ls_cl * stepscale * dderiv) then
                             ! Accept the line-search step
+                            xnorm = scaled_norm(xnew - x, s)
                             x = xnew
                             fvec = fnew
                             fnorm = fnewnorm
                             iter = iter + 1
+                            accepted = .true.
 
                             ! Modestly adjust the trust-region radius
-                            delta = max(stepscale * xnorm, 1.0d-12)
+                            delta = max(xnorm, 1.0d-12)
                             exit backtrack
                         end if
                         stepscale = stepscale * ls_beta
@@ -1174,28 +1141,14 @@ contains
                 exit outer
             end if
 
-            ! Test for convergence
+            ! Stationarity is checked with the Jacobian at the accepted point.
             if (present(ib)) then
                 call ib%log_iteration(fnewnorm, xnorm, gnorm)
             end if
-            if (xnorm <= xtol) then
-                converged = .true.
-                xcnvrg = .true.
-                exit outer
-            end if
-            if (abs(actred) <= ftol .and. abs(prered) <= ftol .and. &
-                0.5d0 * rho <= 1.0d0) &
-            then
-                converged = .true.
-                fcnvrg = .true.
-                exit outer
-            end if
-            if (gnorm <= gtol) then
-                converged = .true.
-                gcnvrg = .true.
-                exit outer
-            end if
-            if (neval >= maxeval) exit outer
+            small_step = accepted .and. xnorm <= xtol
+            small_reduction = accepted .and. trust_step .and. &
+                abs(actred) <= ftol .and. abs(prered) <= ftol .and. &
+                0.5d0 * rho <= 1.0d0
         end do outer
 
     900     continue
@@ -1219,6 +1172,52 @@ contains
 
 ! ******************************************************************************
 ! HELPER ROUTINES
+! ------------------------------------------------------------------------------
+    pure function projected_gradient_norm(x, g, xl, xu) result(rst)
+        !! Computes the scaled infinity norm of the box-projected gradient.
+        real(real64), intent(in), dimension(:) :: x
+            !! Feasible solution estimate.
+        real(real64), intent(in), dimension(size(x)) :: g
+            !! Gradient of one half the squared residual norm.
+        real(real64), intent(in), dimension(size(x)) :: xl
+            !! Lower variable bounds.
+        real(real64), intent(in), dimension(size(x)) :: xu
+            !! Upper variable bounds.
+        real(real64) :: rst
+            !! Maximum projected component divided by max(1, abs(x(i))).
+
+        integer :: i
+        real(real64) :: component, big
+
+        rst = 0.0d0
+        big = huge(1.0d0)
+        do i = 1, size(x)
+            ! Bound the gradient by the distance to the relevant bound without
+            ! overflowing that distance or subtracting nearly equal iterates.
+            component = abs(g(i))
+            if (g(i) > 0.0d0) then
+                if (x(i) <= xl(i)) then
+                    component = 0.0d0
+                else if (xl(i) < 0.0d0) then
+                    if (x(i) <= big + xl(i)) &
+                        component = min(component, x(i) - xl(i))
+                else
+                    component = min(component, x(i) - xl(i))
+                end if
+            else if (g(i) < 0.0d0) then
+                if (x(i) >= xu(i)) then
+                    component = 0.0d0
+                else if (xu(i) > 0.0d0) then
+                    if (x(i) >= xu(i) - big) &
+                        component = min(component, xu(i) - x(i))
+                else
+                    component = min(component, xu(i) - x(i))
+                end if
+            end if
+            rst = max(rst, component / max(1.0d0, abs(x(i))))
+        end do
+    end function
+
 ! ------------------------------------------------------------------------------
     pure function alpha_box(x, p, xl, xu) result(rst)
         !! Computes the maximum feasible alpha such that:
@@ -1348,8 +1347,8 @@ contains
             !! The N-element array containing the upper bounds.
         real(real64), intent(out), dimension(:) :: p
             !! The updated step size.
-        real(real64), intent(out), dimension(:) :: g
-            !! The N-element gradient vector.
+        real(real64), intent(inout), dimension(:) :: g
+            !! The N-element gradient, projected at active bounds on output.
         real(real64), intent(out), dimension(:) :: Jp
             !! The M-element array resulting from J * p.
         real(real64), intent(out) :: prered
@@ -1365,9 +1364,6 @@ contains
         m = size(jac, 1)
         n = size(jac, 2)
         allocate(pgn(n), psd(n), u(n), v(n), Jg(m))
-
-        ! Compute the gradient vector
-        call dgemv('T', m, n, 1.0d0, jac, m, f, 1, 0.0d0, g, 1)
 
         active_bound = .false.
         do column = 1, n
@@ -1427,7 +1423,7 @@ contains
                         end if
                     end if
                     t = max(0.0d0, min(1.0d0, t))
-                    p = psd + t * u(1:n)
+                    p = psd + t * (pgn - psd)
                 end if
             end if
         else

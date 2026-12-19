@@ -92,9 +92,13 @@ module nonlin_optimize
     type, extends(line_search_optimizer) :: bfgs
         !! Defines a Broyden–Fletcher–Goldfarb–Shanno (BFGS) optimizer for
         !! minimization of smooth functions of multiple variables.  The method
-        !! uses a quasi-Newton inverse Hessian approximation and the update
+        !! maintains an upper-triangular factor \(R\) of a Hessian
+        !! approximation \(B = R^T R\) and uses the update
         !! $$ B_{k+1} = B_k + \frac{y_k y_k^T}{y_k^T s_k} - \frac{B_k s_k s_k^T B_k}{s_k^T B_k s_k} $$
         !! with \(s_k = x_{k+1}-x_k\) and \(y_k = \nabla f(x_{k+1})-\nabla f(x_k)\). 
+        !! Rank-update steps evaluate \(B s\) using triangular products
+        !! without forming \(B\); the initial and low-curvature paths retain
+        !! the explicit factorization.
         !!
         !! See Also:
         !!
@@ -111,12 +115,12 @@ module nonlin_optimize
     end type
 
     interface
-        subroutine DSYMV(uplo, n, alpha, a, lda, x, incx, beta, y, incy)
+        subroutine DTRMV(uplo, trans, diag, n, a, lda, x, incx)
             use iso_fortran_env, only : real64
-            character, intent(in) :: uplo
-            integer, intent(in) :: n, lda, incx, incy
-            real(real64), intent(in) :: alpha, beta, a(lda,*), x(*)
-            real(real64), intent(inout) :: y(*)
+            character, intent(in) :: uplo, trans, diag
+            integer, intent(in) :: n, lda, incx
+            real(real64), intent(in) :: a(lda,*)
+            real(real64), intent(inout) :: x(*)
         end subroutine
     end interface
 
@@ -742,14 +746,13 @@ contains
                     call dlaset('A', n, n, zero, temp, r, n)
                 end if
 
-                ! Compute: B = R**T * R
-                call tri_mtx_mult(.true., one, r, zero, b)
-
-                ! Compute bdx = B * dX (B is symmetric)
-                call dsymv('u', n, one, b, n, dx, 1, zero, bdx, 1)
-
                 ! Perform the actual update
                 if (ydx > small .and. iter > 1) then
+                    ! Compute B * dX = R**T * (R * dX) without forming B.
+                    bdx = dx
+                    call dtrmv('U', 'N', 'N', n, r, n, bdx, 1)
+                    call dtrmv('U', 'T', 'N', n, r, n, bdx, 1)
+
                     ! Compute the rank 1 update and downdate
                     u = y / sqrt(ydx)
                     v = bdx / sqrt(dot_product(dx, bdx))
@@ -757,6 +760,7 @@ contains
                     call cholesky_rank1_downdate(r, v)
                 else
                     ! Compute the factorization
+                    call tri_mtx_mult(.true., one, r, zero, b)
                     r = cholesky_factor(b, .true.)
                 end if
 

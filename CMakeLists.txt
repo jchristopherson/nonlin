@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 project(
     nonlin
     LANGUAGES Fortran
-    VERSION 3.1.2
+    VERSION 3.2.0
 )
 set(CMAKE_Fortran_STANDARD 2018)
 set(CMAKE_Fortran_STANDARD_REQUIRED TRUE)
@@ -35,4 +35,10 @@ option(BUILD_NONLIN_EXAMPLES "Build nonlin examples")
 message(STATUS "Build nonlin examples: ${BUILD_NONLIN_EXAMPLES}")
 if (BUILD_NONLIN_EXAMPLES)
   add_subdirectory(examples)
+endif()
+
+# Benchmarks
+option(BUILD_NONLIN_BENCHMARKS "Build nonlin benchmarks" OFF)
+if (BUILD_NONLIN_BENCHMARKS)
+  add_subdirectory(benchmarks)
 endif()

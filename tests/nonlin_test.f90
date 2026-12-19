@@ -61,6 +61,19 @@ program main
         if (.not.rst) stop -1
         stop
     end if
+    if (test_name == "constrained_trust_region") then
+        rst = test_constrained_trust_region()
+        if (.not.rst) stop -1
+        stop
+    end if
+    if (test_name == "constrained_projected_gradient") then
+        rst = test_constrained_projected_gradient()
+        if (.not.rst) stop -1
+        stop
+    end if
+    if (test_name == "least_squares_empty") then
+        call test_least_squares_empty()
+    end if
     if (test_name == "newton_invalid_scale" .or. &
         test_name == "newton_nan_scale" .or. &
         test_name == "newton_invalid_fold" .or. &
@@ -108,6 +121,9 @@ program main
     rst = test_least_squares_2()
     if (.not.rst) overall = .false.
 
+    rst = test_least_squares_qr()
+    if (.not.rst) overall = .false.
+
     call test_least_squares_3()
 
     rst = test_brent_1()
@@ -148,6 +164,12 @@ program main
     if (.not.rst) overall = .false.
 
     rst = test_bfgs_3()
+    if (.not.rst) overall = .false.
+
+    rst = test_bfgs_coupled()
+    if (.not.rst) overall = .false.
+
+    rst = test_bfgs_trajectory()
     if (.not.rst) overall = .false.
 
     rst = test_bfgs_ad()
@@ -193,6 +215,12 @@ program main
     if (.not.rst) overall = .false.
 
     rst = test_constrained_least_squares_bounds()
+    if (.not.rst) overall = .false.
+
+    rst = test_constrained_trust_region()
+    if (.not.rst) overall = .false.
+
+    rst = test_constrained_projected_gradient()
     if (.not.rst) overall = .false.
 
     rst = test_solve_brent_1()
@@ -241,6 +269,9 @@ program main
     if (.not.rst) overall = .false.
 
     rst = test_iteration_newton_1var()
+    if (.not.rst) overall = .false.
+
+    rst = test_newton_1var_returned_residual()
     if (.not.rst) overall = .false.
 
     rst = test_iteration_newton()
