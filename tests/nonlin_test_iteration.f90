@@ -35,6 +35,7 @@ module nonlin_test_iteration
     private
     public :: test_iteration_brent
     public :: test_iteration_newton_1var
+    public :: test_newton_1var_returned_residual
     public :: test_iteration_newton
     public :: test_iteration_quasi_newton
     public :: test_iteration_least_squares
@@ -68,6 +69,18 @@ contains
         real(real64) :: df
         n_diff = n_diff + 1
         df = 3.0d0 * x**2
+    end function
+
+    function df_zero(x, args) result(df)
+        !! Forces the safeguarded solver to use bisection.
+        real(real64), intent(in) :: x
+            !! Scalar argument.
+        class(*), intent(in), optional :: args
+            !! Unused callback context.
+        real(real64) :: df
+            !! Zero derivative.
+        n_diff = n_diff + 1
+        df = 0.0d0
     end function
 
     ! Two-equation system, SOLUTION: (5, 3)
@@ -216,6 +229,73 @@ contains
         if (.not.check) then
             call report("Newton (1 variable)", ib)
             print *, "  root: ", x
+        end if
+    end function
+
+! ------------------------------------------------------------------------------
+    function test_newton_1var_returned_residual() result(check)
+        !! Checks the final residual on both small-step exit paths.
+        type(newton_1var_solver) :: solver
+        type(fcn1var_helper) :: obj, fd_obj
+        procedure(fcn1var), pointer :: fcn, diff
+        type(iteration_behavior) :: ib
+        type(value_pair) :: limits
+        real(real64) :: x, f
+        integer :: mode
+        logical :: check
+
+        check = .true.
+        fcn => f_cubic
+        diff => df_cubic
+        call obj%set_fcn(fcn)
+        call obj%set_diff(diff)
+        call fd_obj%set_fcn(fcn)
+        call solver%set_fcn_tolerance(1.0d-14)
+        call solver%set_var_tolerance(1.0d-2)
+        limits%x1 = 0.0d0
+        limits%x2 = 2.0d0
+        do mode = 1, 2
+            call reset_counts()
+            if (mode == 1) then
+                call solver%solve(obj, x, limits, f, ib)
+            else
+                call solver%solve(fd_obj, x, limits, f, ib)
+            end if
+            if (.not.ib%converge_on_chng .or. .not.ieee_is_finite(f) .or. &
+                abs(f - (x**3 - 2.0d0)) > 1.0d-14) then
+                check = .false.
+                print *, "Scalar Newton returned a stale small-step residual"
+            end if
+            if (mode == 1) then
+                if (ib%fcn_count /= n_fcn .or. &
+                    ib%jacobian_count /= n_diff) check = .false.
+            else
+                if (ib%fcn_count + ib%jacobian_count /= n_fcn) &
+                    check = .false.
+            end if
+        end do
+
+        call solver%solve(obj, x, limits, f)
+        if (.not.ieee_is_finite(f) .or. &
+            abs(f - (x**3 - 2.0d0)) > 1.0d-14) then
+            check = .false.
+            print *, "Scalar Newton residual is stale without statistics"
+        end if
+
+        diff => df_zero
+        call obj%set_diff(diff)
+        call solver%set_var_tolerance(1.1d0)
+        call solver%set_diff_tolerance(0.0d0)
+        limits%x1 = -2.0d0
+        limits%x2 = 2.0d0
+        call reset_counts()
+        call solver%solve(obj, x, limits, f, ib)
+        if (.not.ib%converge_on_chng .or. .not.ieee_is_finite(f) .or. &
+            abs(x - 1.0d0) > 1.0d-14 .or. &
+            abs(f - (x**3 - 2.0d0)) > 1.0d-14 .or. &
+            ib%fcn_count /= n_fcn .or. ib%jacobian_count /= n_diff) then
+            check = .false.
+            print *, "Scalar Newton returned a stale bisection residual"
         end if
     end function
 

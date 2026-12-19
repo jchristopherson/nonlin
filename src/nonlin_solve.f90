@@ -1172,7 +1172,6 @@ contains
         end if
 
         ! Report out iteration statistics and other optional outputs
-        if (present(f)) f = ff
         if (present(ib)) then
             ib%iter_count = iter
             ib%fcn_count = neval

@@ -14,6 +14,12 @@ target_link_libraries(sparse_newton_benchmark PRIVATE nonlin benchmark_clock)
 add_executable(dense_solver_benchmark dense_solver_benchmark.f90)
 target_link_libraries(dense_solver_benchmark PRIVATE nonlin benchmark_clock)
 
+add_executable(other_solver_benchmark other_solver_benchmark.f90)
+target_link_libraries(other_solver_benchmark PRIVATE nonlin benchmark_clock)
+
+add_executable(bfgs_product_benchmark bfgs_product_benchmark.f90)
+target_link_libraries(bfgs_product_benchmark PRIVATE nonlin benchmark_clock)
+
 if (BUILD_SHARED_LIBS AND WIN32)
     add_custom_command(
         TARGET sparse_newton_benchmark POST_BUILD
@@ -29,9 +35,77 @@ if (BUILD_SHARED_LIBS AND WIN32)
         $<TARGET_FILE_DIR:dense_solver_benchmark>
         COMMAND_EXPAND_LISTS
     )
+    add_custom_command(
+        TARGET other_solver_benchmark POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_RUNTIME_DLLS:other_solver_benchmark>
+        $<TARGET_FILE_DIR:other_solver_benchmark>
+        COMMAND_EXPAND_LISTS
+    )
+    add_custom_command(
+        TARGET bfgs_product_benchmark POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_RUNTIME_DLLS:bfgs_product_benchmark>
+        $<TARGET_FILE_DIR:bfgs_product_benchmark>
+        COMMAND_EXPAND_LISTS
+    )
 endif()
 
 if (BUILD_TESTING)
+    foreach(order 1 2)
+        add_test(NAME benchmark_bfgs_product_${order}
+            COMMAND $<TARGET_FILE:bfgs_product_benchmark> 8 20000 50000 ${order})
+        set_tests_properties(benchmark_bfgs_product_${order}
+            PROPERTIES ENVIRONMENT
+            "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+    endforeach()
+    foreach(statistics stats nostats)
+        foreach(derivative analytic ad fd)
+            add_test(NAME benchmark_bfgs_${derivative}_${statistics}
+                COMMAND $<TARGET_FILE:other_solver_benchmark>
+                    bfgs 8 2 ${derivative} ${statistics})
+            set_tests_properties(benchmark_bfgs_${derivative}_${statistics}
+                PROPERTIES ENVIRONMENT
+                "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+        endforeach()
+        foreach(objective real ad)
+            add_test(NAME benchmark_nelder_${objective}_${statistics}
+                COMMAND $<TARGET_FILE:other_solver_benchmark>
+                    nelder 4 2 ${objective} ${statistics})
+            set_tests_properties(benchmark_nelder_${objective}_${statistics}
+                PROPERTIES ENVIRONMENT
+                "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+        endforeach()
+        foreach(problem cubic cosine)
+            add_test(NAME benchmark_brent_${problem}_${statistics}
+                COMMAND $<TARGET_FILE:other_solver_benchmark>
+                    brent 1 2 none ${statistics} ${problem})
+            set_tests_properties(benchmark_brent_${problem}_${statistics}
+                PROPERTIES ENVIRONMENT
+                "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            foreach(derivative analytic fd)
+                add_test(NAME benchmark_newton1_${problem}_${derivative}_${statistics}
+                    COMMAND $<TARGET_FILE:other_solver_benchmark>
+                        newton1 1 2 ${derivative} ${statistics} ${problem})
+                set_tests_properties(
+                    benchmark_newton1_${problem}_${derivative}_${statistics}
+                    PROPERTIES ENVIRONMENT
+                    "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            endforeach()
+        endforeach()
+    endforeach()
+    add_test(NAME benchmark_other_invalid_mode
+        COMMAND $<TARGET_FILE:other_solver_benchmark> bfgs 8 1 invalid)
+    add_test(NAME benchmark_other_invalid_dimension
+        COMMAND $<TARGET_FILE:other_solver_benchmark> brent 2 1 none)
+    add_test(NAME benchmark_other_invalid_repetitions
+        COMMAND $<TARGET_FILE:other_solver_benchmark> bfgs 8 0 analytic)
+    add_test(NAME benchmark_other_invalid_problem
+        COMMAND $<TARGET_FILE:other_solver_benchmark>
+            newton1 1 1 fd stats invalid)
+    set_tests_properties(benchmark_other_invalid_mode
+        benchmark_other_invalid_dimension benchmark_other_invalid_repetitions
+        benchmark_other_invalid_problem PROPERTIES WILL_FAIL TRUE)
     foreach(problem line grid transport)
         add_test(NAME benchmark_sparse_newton_${problem}
             COMMAND $<TARGET_FILE:sparse_newton_benchmark> ${problem} 8 2)

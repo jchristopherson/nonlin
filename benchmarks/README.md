@@ -3,7 +3,8 @@
 The benchmarks are optional standalone programs. They cover sparse Newton,
 Jacobian-free Newton--Krylov (JFNK),
 dense Newton and quasi-Newton, unconstrained and constrained least squares,
-and fixed-parameter and pseudo-arclength continuation. Results are
+fixed-parameter and pseudo-arclength continuation, BFGS, Nelder--Mead,
+Brent, and safeguarded scalar Newton. Results are
 exploratory, not general rankings of compilers or algorithms.
 
 ## Build and run
@@ -17,13 +18,13 @@ cmake --preset gfortran-benchmark -DBUILD_TESTING=OFF `
   -DBUILD_NONLIN_EXAMPLES=OFF -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF `
   -DBLA_VENDOR=Intel10_64_dyn
 cmake --build build\gfortran-benchmark --target sparse_newton_benchmark `
-  dense_solver_benchmark
+  dense_solver_benchmark other_solver_benchmark bfgs_product_benchmark
 
 cmake --preset ifx-benchmark -DBUILD_TESTING=OFF `
   -DBUILD_NONLIN_EXAMPLES=OFF -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF `
   -DBLA_VENDOR=Intel10_64_dyn
 cmake --build build\ifx-benchmark --target sparse_newton_benchmark `
-  dense_solver_benchmark
+  dense_solver_benchmark other_solver_benchmark bfgs_product_benchmark
 ```
 
 For IFX on Windows, initialize both the Visual Studio and oneAPI environments
@@ -516,3 +517,260 @@ vtune -report hotspots -result-dir build\vtune-dense-example -group-by function
 ```
 
 These are investigation candidates, not demonstrated optimizations.
+
+## Optimization and scalar solver benchmarks
+
+`other_solver_benchmark` accepts
+`[solver [variables [repetitions [mode [stats|nostats [cubic|cosine]]]]]]`.
+The defaults are `bfgs 16 10 analytic stats cubic`. Repetitions are
+1--1,000,000. Optimizers require 2--512 variables; scalar solvers require
+one. Modes are `analytic`, `fd`, or `ad` for `bfgs`; `real` or `ad` for
+`nelder`; `none` for `brent`; and `analytic` or `fd` for `newton1`.
+Nelder--Mead and Brent do not compute derivatives; scalar Newton has no AD
+interface. Nelder's AD mode measures an AD-only **objective**, not an AD
+gradient. `stats` requests iteration history and counts, while `nostats`
+omits the optional statistics argument entirely.
+
+For example, after setting the thread environment above:
+
+```powershell
+$bin = ".\build\gfortran-benchmark\benchmarks\other_solver_benchmark.exe"
+& $bin bfgs 128 25 analytic stats
+& $bin bfgs 128 25 fd stats
+& $bin bfgs 128 25 ad stats
+& $bin nelder 16 500 real stats
+& $bin brent 1 200000 none stats cubic
+& $bin newton1 1 200000 fd nostats cosine
+```
+
+The optimizer minimizes a manufactured coupled positive-definite quadratic
+plus quartic, with `d_i = x_i - 1`,
+
+```
+f(x) = sum(0.5 * (1 + 4*(i-1)/n) * d_i**2 + 0.025*d_i**4)
+       + 0.05/n * (sum(d_i))**2.
+```
+
+The unique minimum is `x=1`, `f=0`. Starting values range from 0.3 to 0.6.
+BFGS uses gradient tolerance `1e-7` and a 1,000-evaluation limit; Nelder--Mead
+uses objective-spread tolerance `1e-12` and a 20,000-evaluation limit. Before
+each Nelder--Mead solve, the benchmark resets the retained simplex to the
+same axis-aligned simplex with edge length 1; otherwise the object reuses its
+previous simplex. Resetting it is outside the timed interval. The scalar
+problems are `x**3 - 2` on `[0,2]` and `cos(x) - x` on `[0,1]`, with
+function tolerance `1e-10`, variable tolerance `1e-12`, and a limit of 100.
+
+The analytic gradient is checked against a centered directional difference;
+for BFGS the selected gradient is checked too. After one warm-up, each solve
+is timed separately and then independently checked outside the timed region.
+Optimizer results must be finite, have max solution error and analytic
+gradient 2-norm each at most `1e-5`; scalar results must have root error at
+most `1e-8` and residual at most `1e-9`. All returned objective/residual
+values must agree with independent evaluation within `1e-9`. When `stats`
+is requested a convergence flag is also required. The timed interval includes
+allocations, line search and, where requested, history setup and logging, but
+not reset, checking, or output. The program reports actual real, dual,
+gradient, scalar function, and scalar derivative callback calls separately
+from solver counters. AD mode registers only the dual callback, so it also
+uses dual arithmetic for ordinary objective values. An application can
+register both real and dual callbacks to avoid that cost for ordinary values.
+
+### Measurements
+
+Measured on the Intel Core i7-4790K, using the same optimized GNU 15.2.0 and IFX 2026.2.1
+builds, sequential oneMKL and thread settings as above. BFGS runs include the
+triangular-product change, scalar runs include the Newton returned-residual
+fix, and the benchmark harness is uncommitted. Each entry is the arithmetic
+mean of three
+independent process means, ordered GNU/IFX, IFX/GNU, GNU/IFX. The timed
+repetitions per process are shown; accuracy checks passed in every run.
+Units are **microseconds per solve** and `stats` is enabled unless stated
+otherwise. These synthetic inexpensive callbacks, a shared machine and
+short solve times make the results illustrative, not general rankings.
+
+| Solver | Variables | Mode | Solves/process | GNU us | IFX us |
+|---|---:|---|---:|---:|---:|
+| BFGS | 16 | analytic | 3000 | 53.8 | 48.7 |
+| BFGS | 16 | FD | 1500 | 68.0 | 58.9 |
+| BFGS | 16 | AD | 1000 | 173.7 | 334.8 |
+| BFGS | 64 | analytic | 400 | 998.1 | 839.5 |
+| BFGS | 64 | FD | 200 | 1281 | 1009 |
+| BFGS | 64 | AD | 100 | 3430 | 6399 |
+| BFGS | 128 | analytic | 150 | 7285 | 5877 |
+| BFGS | 128 | FD | 150 | 9409 | 6710 |
+| BFGS | 128 | AD | 50 | 17108 | 28813 |
+| Nelder--Mead | 4 | real | 10000 | 31.3 | 29.8 |
+| Nelder--Mead | 4 | AD objective | 5000 | 51.7 | 89.0 |
+| Nelder--Mead | 8 | real | 3000 | 93.6 | 73.7 |
+| Nelder--Mead | 16 | real | 500 | 388.6 | 335.0 |
+| Nelder--Mead | 16 | AD objective | 250 | 1046 | 1923 |
+| Brent, cubic | 1 | no derivative | 200000 | 0.668 | 0.731 |
+| Brent, cubic | 1 | no derivative, nostats | 200000 | 0.337 | 0.212 |
+| Newton, cubic | 1 | analytic | 200000 | 0.641 | 0.768 |
+| Newton, cubic | 1 | analytic, nostats | 200000 | 0.253 | 0.213 |
+| Newton, cubic | 1 | FD | 200000 | 0.702 | 0.785 |
+| Newton, cubic | 1 | FD, nostats | 200000 | 0.291 | 0.236 |
+| Brent, cosine | 1 | no derivative | 200000 | 0.561 | 0.738 |
+| Newton, cosine | 1 | analytic | 200000 | 0.776 | 0.745 |
+| Newton, cosine | 1 | FD | 200000 | 0.657 | 0.804 |
+
+Noise is material: GNU Nelder--Mead at `n=8` ranged from 57.9 to 111.8 us
+and GNU BFGS analytic at `n=128` ranged from 6.95 to 7.54 ms. Scalar
+results are especially approximate: the reported clock resolution is
+0.1 us, each solve is timed separately, and timer overhead and quantization
+are significant relative to the solve. The comparison with and without
+statistics changes history collection but not the returned value or checks.
+A separate three-process Nelder `n=16` comparison gave GNU means of
+323 us with statistics and 263 us without; IFX gave 305 us and 224 us.
+The runs were not interleaved, and should be interpreted with the observed
+noise, not as precise speedups.
+
+Per solve, BFGS used 20, 28 and 29 iterations at `n=16`, 64 and 128.
+At `n=128`, it reported 31 function and 30 gradient evaluations. Analytic
+mode actually made 31 real objective and 30 gradient calls; FD made 3,871
+real objective calls and AD made 3,871 dual calls. At `n=4`, 8 and 16,
+Nelder--Mead used 120, 331 and 1,598 iterations and 216, 527 and 2,216
+objective calls. Brent cubic used 7 iterations and 8 residual calls; scalar
+Newton cubic used 5 iterations, 9 reported residual evaluations and 6
+derivatives. Its FD path actually made 15 residual calls, since the reported
+count omits the 6 finite-difference probes. Counts describe these cases,
+not universal costs. In the measured GNU cases the largest optimizer
+solution error was `6.46e-7` and gradient norm `3.07e-6`; the largest
+checked scalar residual was `3.43e-13`.
+
+### Profiles and opportunities
+
+VTune 2026.7 user-mode software sampling with call stacks was run serially.
+The BFGS profiles include the triangular-product change; the Nelder and
+scalar profiles predate the scalar Newton returned-residual fix.
+Profiles include the benchmark's setup, warm-up, resets and independent
+checks, unlike the timed interval. System and MKL symbols were incomplete,
+hardware counters unavailable, and short-run sampling and profiler overhead
+limit attribution. Percentages below are fractions of **whole-process sampled
+CPU time**, not wall-time savings, and inclusive entries overlap their
+children:
+
+| Profile | Solves | Selected sampled CPU time |
+|---|---:|---|
+| GNU BFGS 128 analytic | 600 | fallback `tri_mtx_mult` 3.327 s self / 4.672 s total (71.2%) |
+| IFX BFGS 128 analytic | 600 | fallback `tri_mtx_mult` 2.543 s self / 4.191 s total (60.7%) |
+| GNU Nelder 16 real | 6000 | history logging 2.770 s inclusive / 4.805 s total; extrapolation 1.110 s inclusive |
+| GNU Nelder 16 AD | 2500 | dual objective 2.106 s inclusive / 3.893 s total; history logging 0.941 s inclusive |
+| GNU Brent cubic, stats | 1000000 | history logging 2.189 s inclusive / 2.929 s total |
+| GNU Newton cubic FD, stats | 1000000 | history logging 1.820 s inclusive / 2.589 s total |
+
+The following are proposed experiments, not implemented or guaranteed gains:
+
+- BFGS still reconstructs `B = R^T R` in the initial and low-curvature
+  fallback branches. The profile indicates that this remaining work is
+  important on the measured problem. Any alternative needs to preserve
+  factorization failure and numerical behavior; limited-memory BFGS would
+  be a separate large-problem algorithm.
+- The optimizer helper's forward AD and FD gradient paths evaluate the
+  objective once per coordinate. Analytic gradients avoid those calls.
+  Consider alternative gradient implementations or batched differentiation
+  where supported; for derivative-free Nelder--Mead, provide a real objective
+  when possible rather than paying for dual arithmetic.
+- History initialization allocates and fills arrays sized by the evaluation
+  limit, and logging computes three logarithms per recorded iteration.
+  Consider a separately selectable lightweight counts-only mode, reusable
+  buffers, or deferred history conversion while preserving existing history
+  semantics. Supplying no statistics already avoids these costs. Profile
+  Nelder's simplex scans and strided row sums separately after history cost
+  is reduced; the current samples do not establish that they dominate.
+- Scalar Newton computes the derivative before checking the newly evaluated
+  residual for convergence, and performs a final residual call when an output
+  value is requested. Consider deferring the derivative until needed and
+  reusing a known-current residual. Validate endpoint, bisection and
+  small-step paths and actual callback counts.
+
+Scalar Newton now retains its freshly evaluated final residual rather than
+overwriting it with the previous iteration's value. Regression tests exercise
+Newton and bisection small-step exits, analytic and FD derivatives, callback
+counts, and the optional-statistics path.
+
+### BFGS product
+
+The rank-update branch needs `B*s` for `B=R^T R` and `s=dx`. In exact
+arithmetic this is `R^T*(R*s)`. The solver now uses two upper-triangular
+BLAS `dtrmv` calls in that branch instead of constructing the full matrix.
+The initial iteration and the `y^T s <= 1e-10` fallback still use
+reconstruction and Cholesky factorization. In particular,
+skipping the fallback factorization merely because the input is already a
+factor would change behavior for singular, nonfinite or ill-conditioned
+matrices and is not justified by this experiment.
+
+An isolated GNU `-O2`, sequential-oneMKL kernel probe compared the current
+`tri_mtx_mult` plus `dsymv` with two `dtrmv` calls on deterministic upper
+triangular factors with diagonal entries `1 + 4*(j-1)/n`, off-diagonal
+entries `0.05*sin(i*j)/n`, and vector entries `sin(j)`. It timed batches
+with the vector copied for the triangular calls and alternated order
+current/alternative, alternative/current, current/alternative. Each value is
+the mean of three process means, in microseconds per product. Batch sizes
+were 300,000/2,000,000 at `n=16`, 20,000/800,000 at `n=64`,
+3,000/250,000 at `n=128`, and 400/60,000 at `n=256` for the
+current/alternative kernels respectively.
+Each loop slightly increments the first vector entry and accumulates a
+checksum; these operations are included in both timings. The numerical
+comparison is made before timing.
+
+| Variables | Reconstruct and multiply | Two triangular products |
+|---:|---:|---:|
+| 16 | 1.038 | 0.266 |
+| 64 | 54.62 | 0.645 |
+| 128 | 459.8 | 1.917 |
+| 256 | 3832 | 9.750 |
+
+Across these samples the initial vectors agreed to relative infinity-norm
+error at most `7.2e-16`, and `s^T B s` to relative error at most `3.5e-16`.
+These are kernel measurements on well-conditioned synthetic factors, **not**
+an end-to-end solver speedup or a numerical-stability proof. Regression
+tests compare steps against independently assembled BFGS Hessian updates
+and check coupled objectives with and without a line search; the full-solve
+benchmarks above check analytic, AD and FD gradients. These cases do not
+establish robustness on all ill-conditioned problems.
+
+The standalone probe accepts `[variables [reconstruction-repetitions
+[triangular-repetitions [order]]]]`; order 1 times reconstruction first
+and 2 times the triangular products first. For example:
+
+```powershell
+$probe = ".\build\gfortran-benchmark\benchmarks\bfgs_product_benchmark.exe"
+& $probe 128 3000 250000 1
+& $probe 128 3000 250000 2
+```
+
+### Iteration-history investigation
+
+Nelder--Mead and both scalar solvers already avoid history allocation and
+logging when `ib` is omitted; the `nostats` rows demonstrate that path. This
+also omits iteration counts and convergence flags, so it is not an isolated
+measurement of a counts-only mode. With `ib` present, `initialize` allocates
+and fills three arrays sized to the evaluation limit and each recorded
+iteration computes three `log10` values. At the Nelder benchmark's limit of
+20,000 this is 480,000 bytes of array storage per initialization. The VTune
+samples above show logging as a significant cost for these cheap objectives.
+
+Removing history whenever statistics are requested would change the public
+`get_convergence_history()` behavior and break existing tests and callers.
+Nelder logs objective spread with NaN placeholders; Brent logs residual and
+bracket change with a NaN placeholder; Newton logs residual, step and
+derivative after evaluating a step. History snapshots are independent, and
+zero and NaN entries have established semantics. A compatible direction is
+an explicit **counts-only opt-in**, retaining history by default. Configuration
+placement needs care: several other solvers declare `ib` as `intent(out)`,
+so a setting stored only on a preconfigured `ib` object cannot be assumed
+to survive entry across the existing solver interfaces. Alternatively,
+retaining history while reusing buffers or deferring logarithms may reduce
+overhead, but must preserve reset, snapshot, NaN and zero behavior.
+No history-collection behavior has been changed.
+
+Example profile (use a new result directory for each run):
+
+```powershell
+vtune -collect hotspots -knob sampling-mode=sw `
+  -knob enable-stack-collection=true -result-dir build\vtune-bfgs-example -- `
+  .\build\gfortran-benchmark\benchmarks\other_solver_benchmark.exe `
+  bfgs 128 400 analytic stats
+vtune -report gprof-cc -result-dir build\vtune-bfgs-example
+```

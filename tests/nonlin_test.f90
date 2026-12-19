@@ -166,6 +166,12 @@ program main
     rst = test_bfgs_3()
     if (.not.rst) overall = .false.
 
+    rst = test_bfgs_coupled()
+    if (.not.rst) overall = .false.
+
+    rst = test_bfgs_trajectory()
+    if (.not.rst) overall = .false.
+
     rst = test_bfgs_ad()
     if (.not.rst) overall = .false.
 
@@ -263,6 +269,9 @@ program main
     if (.not.rst) overall = .false.
 
     rst = test_iteration_newton_1var()
+    if (.not.rst) overall = .false.
+
+    rst = test_newton_1var_returned_residual()
     if (.not.rst) overall = .false.
 
     rst = test_iteration_newton()
