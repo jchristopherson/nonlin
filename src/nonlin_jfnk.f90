@@ -274,10 +274,10 @@ contains
         end if
         this%context%products = this%context%products + 1
         if (associated(this%context%args)) then
-            call this%context%fcn%jacobian_vector(this%context%x, x, &
+            call this%context%fcn%jacobian_vector_counted(this%context%x, x, &
                 this%context%f, y, flag, this%context%args, evaluations)
         else
-            call this%context%fcn%jacobian_vector(this%context%x, x, &
+            call this%context%fcn%jacobian_vector_counted(this%context%x, x, &
                 this%context%f, y, flag, fcn_count = evaluations)
         end if
         this%context%evaluations = this%context%evaluations + evaluations

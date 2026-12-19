@@ -154,6 +154,7 @@ module nonlin_multi_eqn_mult_var
         procedure, public :: sparse_jacobian => vfh_sparse_jac
         procedure, public :: set_jacobian_vector => vfh_set_jvp
         procedure, public :: jacobian_vector => vfh_jvp
+        procedure, public :: jacobian_vector_counted => vfh_jvp_counted
         procedure, public :: has_automatic_function => vfh_has_auto_fcn
         procedure, public :: has_jacobian_vector => vfh_has_jvp
     end type
@@ -315,6 +316,25 @@ contains
 
 ! ------------------------------------------------------------------------------
     subroutine vfh_jvp(this, x, v, fv, product, flag, args, fcn_count)
+        class(vecfcn_helper), intent(inout) :: this
+        real(real64), intent(in), dimension(:) :: x, v, fv
+        real(real64), intent(out), dimension(:) :: product
+        integer, intent(out) :: flag
+        class(*), intent(in), optional :: args
+        integer, intent(out), optional :: fcn_count
+        integer :: count
+
+        if (present(args)) then
+            call vfh_jvp_counted(this, x, v, fv, product, flag, args, count)
+        else
+            call vfh_jvp_counted(this, x, v, fv, product, flag, &
+                fcn_count = count)
+        end if
+        if (present(fcn_count)) fcn_count = count
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine vfh_jvp_counted(this, x, v, fv, product, flag, args, fcn_count)
         !! Computes J(X)*V using a user product, AD, or forward differences,
         !! in that order. FV must be the current residual at X. A nonzero
         !! FLAG reports a callback failure or an unusable finite difference.
@@ -333,7 +353,7 @@ contains
             !! Zero on success, otherwise a nonzero error.
         class(*), intent(in), optional :: args
             !! Context forwarded to the function or product callback.
-        integer, intent(out), optional :: fcn_count
+        integer, intent(out) :: fcn_count
             !! Residual callback invocations performed by this operation.
             !! Work performed inside a user JVP is not counted.
         real(real64), allocatable :: trial(:), ftrial(:)
@@ -344,7 +364,7 @@ contains
             error stop NL_ARRAY_SIZE_ERROR
         if (.not.this%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
         flag = NL_INVALID_OPERATION_ERROR
-        if (present(fcn_count)) fcn_count = 0
+        fcn_count = 0
         if (.not.all(ieee_is_finite(x)) .or. &
             .not.all(ieee_is_finite(v)) .or. &
             .not.all(ieee_is_finite(fv))) return
@@ -354,7 +374,7 @@ contains
             call this%m_jvp(x, v, product, flag, args)
             if (flag /= 0) return
         else if (associated(this%m_autofcn)) then
-            if (present(fcn_count)) fcn_count = 1
+            fcn_count = 1
             call jvp(this%m_autofcn, x, v, product, this%m_workspace, args)
         else
             vnorm = norm2(v)
@@ -367,7 +387,7 @@ contains
             allocate(trial(size(x)), ftrial(size(fv)))
             trial = x + delta * (v / vnorm)
             if (.not.all(ieee_is_finite(trial)) .or. all(trial == x)) return
-            if (present(fcn_count)) fcn_count = 1
+            fcn_count = 1
             call this%fcn(trial, ftrial, args)
             if (.not.all(ieee_is_finite(ftrial))) return
             product = (ftrial - fv) * scale
