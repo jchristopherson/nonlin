@@ -19,11 +19,11 @@ jobs:
         include:
           - os: ubuntu-latest
             compiler: gcc
-            version: '14'
+            version: '15'
             shared: false
           - os: ubuntu-latest
             compiler: gcc
-            version: '14'
+            version: '15'
             shared: true
           - os: ubuntu-latest
             compiler: gcc
