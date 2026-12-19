@@ -237,6 +237,7 @@ ARPACK and oneMKL revisions. `RelWithDebInfo` used GNU `-O2 -g` and IFX
 sequential MKL thread. IFX emitted an existing warning that `/qopenmp` was
 ignored; its compile also included `/Qopenmp` and `-Qiopenmp`. Compiler
 defaults and different runtime implementations remain part of the comparison.
+The updated constrained-solver results are reported separately below.
 
 Each root case has 128 unknowns and, for least squares, 256 residuals. Every
 entry is the median of three process means, each averaging eight timed solves
@@ -249,60 +250,115 @@ ranged from 35.269 to 40.856 ms. These are not universal rankings.
 | Newton | 0.720 | 1.143 | 1.799 | 1.113 | 1.280 | 3.314 |
 | Quasi-Newton | 2.184 | 1.991 | 2.266 | 2.212 | 2.273 | 3.302 |
 | Least squares | 14.296 | 14.944 | 16.873 | 10.891 | 10.878 | 15.878 |
-| Constrained, interior | 5.212 | 5.762 | 7.746 | 5.677 | 5.612 | 12.294 |
 | Continuation, fixed | 6.044 | 7.062 | 10.111 | 6.700 | 6.910 | 15.730 |
 | Continuation, pseudo | 30.304 | 35.439 | 52.396 | 33.670 | 35.679 | 75.577 |
 
 Across both compilers and all derivative modes, the largest checked root
 residual was `4.889e-10` (pseudo/FD IFX) and largest solution error was
 `3.309e-10`. Each solve used 4 Newton iterations, 7 quasi-Newton iterations,
-6 least-squares iterations, 8 constrained iterations, 15 fixed-continuation
-iterations or 38 pseudo-continuation iterations. Their reported Jacobian
-counts were respectively 4, 2, 6, 7, 15 and 72. Least-squares analytic and
-FD runs reported 6 residual evaluations per GNU solve versus 7 for IFX;
+6 least-squares iterations, 15 fixed-continuation iterations or 38
+pseudo-continuation iterations. Their reported Jacobian counts were
+respectively 4, 2, 6, 15 and 72. Least-squares analytic and FD runs reported
+6 residual evaluations per GNU solve versus 7 for IFX;
 other modes can have different underlying callback counts. For example, on
 the fixed continuation problem, FD invoked the real callback 1965 times and
 AD invoked the dual callback 1950 times per solve, versus the 30 residual
 evaluations reported by the solver.
 
-For the **16-variable active-bound case**, three interleaved process runs
-averaged 50 solves each. Median milliseconds were:
+### Constrained-solver results
 
-| Jacobian | GNU | IFX |
-|---|---:|---:|
-| Analytic | 0.142 | 0.173 |
-| FD | 0.175 | 0.207 |
-| AD | 0.274 | 0.467 |
+The following measurements use NONLIN `7c38479`, with the same machine,
+compiler versions, dependencies, build flags, and single-thread settings
+described above. The timing runs did not overlap. For each entry, three
+independent processes were run in GNU/IFX, IFX/GNU, GNU/IFX order. Each
+process included a warm-up and averaged eight checked solves for the
+128-variable problems or 50 for the 16-variable problem. The table gives
+the median process mean in milliseconds.
 
-All six combinations reached the upper bound with projected gradient zero
-and maximum residual `0.292`, taking 19 iterations per solve. GNU analytic
-ranged from 0.141 to 0.259 ms; these short measurements are noisy.
+| Problem | GNU analytic | GNU FD | GNU AD | IFX analytic | IFX FD | IFX AD |
+|---|---:|---:|---:|---:|---:|---:|
+| Interior, 128 variables | 4.886 | 5.704 | 7.876 | 5.358 | 5.603 | 12.084 |
+| Active, 16 variables | 0.139 | 0.204 | 0.259 | 0.179 | 0.247 | 0.487 |
+| Active, 128 variables | 15.835 | 62.942 | 84.502 | 57.239 | 29.562 | 88.293 |
 
-**Historical correctness failure:** On the 128-variable active-bound problem,
-the measured solver version reported `converge_on_fcn` before reaching the
-known optimum. GNU returned a solution range `[0.57535, 0.8]` with maximum
-error and projected-gradient norm about `0.22465`; IFX returned
-`[0.59507, 0.8]`, both about `0.20493`. The harness rejected these results.
-The failure also reproduced at 32 and 64 variables.
+The interior problem used eight residual and eight Jacobian evaluations per
+solve. These short measurements are noisy and are not universal rankings.
 
-The solver now checks the scaled projected gradient at the returned point
-before reporting convergence. The 128-variable active case subsequently
-passed with analytic, FD and AD Jacobians on both compilers, with maximum
-solution error and unscaled projected-gradient norm at most `1.111e-16`.
-These are correctness checks, not new timing measurements. Reproduce with:
+For the 128-variable active problem, the three process means ranged from
+15.729--17.351, 62.646--63.015, and 84.280--90.522 ms for GNU analytic,
+FD and AD, respectively, and from 57.235--58.088, 29.048--29.742, and
+86.607--98.040 ms for IFX. The solver-reported iteration and Jacobian
+counts per solve were:
+
+| Problem | GNU analytic | GNU FD | GNU AD | IFX analytic | IFX FD | IFX AD |
+|---|---:|---:|---:|---:|---:|---:|
+| Interior, 128 variables | 8 | 8 | 8 | 8 | 8 | 8 |
+| Active, 16 variables | 19 | 19 | 19 | 19 | 19 | 19 |
+| Active, 128 variables | 28 | 94 | 89 | 86 | 43 | 56 |
+
+The active 128-variable residual-evaluation counts were 28/94/91 for GNU
+and 88/43/57 for IFX. These numbers include neither the per-column FD
+evaluations nor AD calls performed in the Jacobian helper. Actual callback
+counts were 28 real, 12,126 real, and 11,483 dual for GNU analytic/FD/AD,
+versus 88 real, 5,547 real, and 7,225 dual for IFX. Different compiler and
+derivative paths therefore perform different amounts of iteration work;
+the timing differences should not be attributed solely to compiler speed.
+The cause of the iteration-count differences has not been established.
+
+Across all constrained timing runs, the largest root solution error was
+`1.333e-15` and the largest root residual was `1.916e-15`. Active runs had
+maximum solution error and unscaled projected-gradient norm at most
+`1.111e-16`, with maximum residual `0.292`. The largest discrepancy between
+returned and independently recomputed residuals was `5.552e-17`.
+
+### Constrained-solver profiles
+
+VTune 2026.7 software sampling was run separately for each compiler.
+Every process included initialization, the Jacobian checks, one warm-up,
+and independent checks after every solve. Values below are sampled
+self CPU time, not solver-only wall time; missing system/MKL debug symbols,
+inlining, and unavailable hardware counters limit attribution.
+
+| Problem and Jacobian | Solves | GNU process CPU; selected self CPU | IFX process CPU; selected self CPU |
+|---|---:|---|---|
+| Interior analytic | 650 | 3.104 s; `dgeqrf` 1.963 s, `dormqr` 0.276 s | 3.956 s; `dgeqrf` 2.113 s, finite-value classification 0.601 s across two functions |
+| Active analytic | 120 | 2.093 s; `dgeqrf` 1.477 s, `dgemv` 0.240 s | 7.391 s; `dgeqrf` 4.592 s, finite-value classification 0.983 s across two functions |
+| Active FD | 80 | 5.136 s; `dgeqrf` 3.368 s, Jacobian helper 0.585 s | 2.946 s; `dgeqrf` 1.454 s, `dgemv` 0.222 s |
+| Active AD | 60 | 5.246 s; `dgeqrf` 2.291 s, dual assignment 0.399 s | 5.922 s; power routine 1.751 s, `dgeqrf` 1.421 s |
+
+All profile cases had 128 variables and 256 residuals. The IFX classification
+samples above sum `IEEE_ARITHMETIC_mp_FOR_IEEE_IS_FINITE_K8` and
+`for_fp_class_t_`; do not remove finite-value checks based on sampling alone.
+AD includes the dual residual callback's arithmetic as well as Jacobian
+generation. The IFX power hotspot reflects this callback and compiler.
+
+The strongest optimization candidate is avoiding an unnecessary QR
+factorization when the dogleg uses the active-bound steepest-descent path:
+the solver currently factors the Jacobian before determining whether
+`solve_qr` will be called. In a separate GNU **debug** run of the analytic
+128-variable active case, 23 of 27 dogleg calls took the active-bound path,
+which does not use the QR factors. The interior run had zero such calls out
+of seven. These counts are workload- and build-specific; verify any change
+against the same convergence and accuracy checks before claiming a speedup.
+The large iteration-count differences between active Jacobian modes also
+warrant investigation before interpreting compiler timing comparisons.
+
+For example, collect an updated active-bound profile with:
 
 ```powershell
-& $bin constrained 128 1 analytic active
+vtune -collect hotspots -knob sampling-mode=sw `
+  -knob enable-stack-collection=true -result-dir build\vtune-cls-example -- `
+  .\build\gfortran-benchmark\benchmarks\dense_solver_benchmark.exe `
+  constrained 128 120 analytic active
+vtune -report hotspots -result-dir build\vtune-cls-example -group-by function
 ```
-
-The timing and profile results above were collected before the convergence
-and trust-region fixes and have not been remeasured.
 
 ### Dense profile observations and opportunities
 
 VTune 2026.7 user-mode software sampling was run separately on each compiler
-with 128 variables and an analytical Jacobian. Each process included
-initialization, one warm-up and the stated number of measured solves; samples
+for the other dense solvers at NONLIN `acbef37`, with 128 variables and an
+analytical Jacobian. Each process included initialization, one warm-up and
+the stated number of measured solves; samples
 are self CPU times, not percentages of the solver-only wall-time benchmark.
 VTune lacked some system/MKL debug symbols and hardware-counter permissions;
 inlining, stripped symbols and short samples limit attribution. These runs
@@ -313,7 +369,6 @@ used the same solve path before the final additional post-solve checks.
 | Newton | 4000 | `dgetrf` 1.526 s; LU wrapper 0.308 s | `dgetrf` 1.455 s; floating-point classification 0.874 s |
 | Quasi-Newton | 1800 | `dgeqrf` 0.791 s; `dorgqr` 0.569 s | `dgeqrf` 1.201 s; `dorgqr` 0.567 s |
 | Least squares | 250 | `lmfactor` 3.544 s | `lmfactor` 2.654 s |
-| Constrained | 650 | `dgeqrf` 2.235 s | `dgeqrf` 2.693 s |
 | Continuation, fixed | 500 | `dgelsy` 2.935 s | `dgelsy` 3.252 s |
 | Continuation, pseudo | 100 | `dgelsy` 3.119 s | `dgelsy` 3.353 s |
 
@@ -346,5 +401,4 @@ vtune -collect hotspots -knob sampling-mode=sw `
 vtune -report hotspots -result-dir build\vtune-dense-example -group-by function
 ```
 
-These are investigation candidates, not demonstrated optimizations. No solver
-implementation was changed for the benchmark.
+These are investigation candidates, not demonstrated optimizations.
