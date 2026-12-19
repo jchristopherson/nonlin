@@ -42,6 +42,8 @@ module nonlin_test_solve
     public :: test_least_squares_2
     public :: test_least_squares_3
     public :: test_least_squares_4
+    public :: test_least_squares_qr
+    public :: test_least_squares_empty
     public :: test_brent_1
     public :: test_brent_2
     public :: test_newton_1var_1
@@ -62,6 +64,9 @@ module nonlin_test_solve
     integer :: newton_line_search_calls = 0
     integer :: constrained_trial_count = 0
     real(real64) :: constrained_first_trial(2), constrained_later_trial
+    type :: least_squares_linear_problem
+        real(real64) :: a(5,3), b(5)
+    end type
 contains
     subroutine constrained_gradient_fcn(x, f, args)
         !! Evaluates a linear residual with an optional constant residual.
@@ -961,6 +966,182 @@ contains
 101     format(A, F9.5, A, F9.5)
 102     format(A, L)
     end function
+
+! ------------------------------------------------------------------------------
+    subroutine least_squares_linear_fcn(x, f, args)
+        !! Evaluates the rectangular linear least-squares test problem.
+        real(real64), intent(in), dimension(:) :: x
+            !! Current solution estimate.
+        real(real64), intent(out), dimension(:) :: f
+            !! Residual vector.
+        class(*), intent(in), optional :: args
+            !! The coefficient matrix and right-hand side.
+
+        select type (args)
+        type is (least_squares_linear_problem)
+            f = matmul(args%a, x) - args%b
+        class default
+            error stop "Missing linear least-squares test data"
+        end select
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine least_squares_linear_jac(x, jac, args)
+        !! Evaluates the rectangular linear test Jacobian.
+        real(real64), intent(in), dimension(:) :: x
+            !! Current solution estimate.
+        real(real64), intent(out), dimension(:,:) :: jac
+            !! Residual Jacobian.
+        class(*), intent(in), optional :: args
+            !! The coefficient matrix and right-hand side.
+
+        select type (args)
+        type is (least_squares_linear_problem)
+            jac = args%a
+        class default
+            error stop "Missing linear least-squares test data"
+        end select
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine least_squares_linear_ad(x, f, args)
+        !! Evaluates the linear test residual for automatic differentiation.
+        type(dual), intent(in), dimension(:) :: x
+            !! Current solution estimate and derivative seeds.
+        type(dual), intent(out), dimension(:) :: f
+            !! Residual values and derivatives.
+        class(*), intent(in), optional :: args
+            !! The coefficient matrix and right-hand side.
+        integer :: i, j
+
+        select type (args)
+        type is (least_squares_linear_problem)
+            do i = 1, size(f)
+                f(i) = -args%b(i)
+                do j = 1, size(x)
+                    f(i) = f(i) + args%a(i,j) * x(j)
+                end do
+            end do
+        class default
+            error stop "Missing linear least-squares test data"
+        end select
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    function test_least_squares_qr() result(check)
+        !! Checks pivoting, scaling, and rank-sensitive rectangular solves.
+        type(least_squares_linear_problem) :: problem
+        type(least_squares_solver) :: solver
+        type(iteration_behavior) :: ib
+        procedure(vecfcn), pointer :: fcn
+        procedure(jacobianfcn), pointer :: jac
+        procedure(vector_function), pointer :: auto_fcn
+        real(real64) :: x(3), f(5), initial(3), target(3), residual(5)
+        real(real64) :: expected_norm, tolerance
+        integer :: testcase, mode
+        logical :: check, valid
+
+        check = .true.
+        fcn => least_squares_linear_fcn
+        jac => least_squares_linear_jac
+        auto_fcn => least_squares_linear_ad
+        call solver%set_step_scaling_factor(0.1d0)
+        call solver%set_max_fcn_evals(500)
+
+        do testcase = 1, 4
+            problem%a = 0.0d0
+            problem%b = 0.0d0
+            target = 0.0d0
+            select case (testcase)
+            case (1)
+                ! Strongly scaled, full-rank columns force a nontrivial pivot.
+                problem%a(1,1) = 1.0d-3
+                problem%a(2,2) = 1.0d3
+                problem%a(1:3,3) = [1.0d0, 2.0d0, 3.0d0]
+                target = [1.25d0, -0.002d0, 1.5d0]
+                problem%b = matmul(problem%a, target)
+                problem%b(5) = 0.25d0
+                initial = [4.0d0, 2.0d0, -3.0d0]
+                expected_norm = 0.25d0
+            case (2)
+                ! Dependent and zero columns admit multiple valid solutions.
+                problem%a(:,1) = [1.0d0, 2.0d0, 0.0d0, 0.0d0, 0.0d0]
+                problem%a(:,2) = 2.0d0 * problem%a(:,1)
+                problem%b = [3.0d0, 6.0d0, 1.0d0, 0.0d0, 0.0d0]
+                initial = 0.0d0
+                expected_norm = 1.0d0
+            case (3)
+                problem%a(1,1:2) = 1.0d0
+                problem%a(2,2) = 1.0d-7
+                problem%a(3,3) = 1.0d0
+                target = [1.0d0, 2.0d0, -0.5d0]
+                problem%b = matmul(problem%a, target)
+                problem%b(5) = 1.0d-8
+                initial = 0.0d0
+                expected_norm = 1.0d-8
+            case (4)
+                problem%b = [1.0d0, -2.0d0, 3.0d0, 0.0d0, 0.0d0]
+                initial = [1.0d0, 2.0d0, 3.0d0]
+                expected_norm = sqrt(14.0d0)
+            end select
+
+            do mode = 1, 3
+                ! FD cannot resolve the deliberately near-dependent column.
+                if (testcase == 3 .and. mode == 2) cycle
+                block
+                    type(vecfcn_helper) :: equations
+                    if (mode == 3) then
+                        call equations%set_auto_fcn(auto_fcn, 5, 3)
+                    else
+                        call equations%set_fcn(fcn, 5, 3)
+                        if (mode == 1) call equations%set_jacobian(jac)
+                    end if
+                    x = initial
+                    call solver%solve(equations, x, f, ib, args = problem)
+                end block
+
+                valid = all(ieee_is_finite(x)) .and. all(ieee_is_finite(f))
+                valid = valid .and. (ib%converge_on_fcn .or. &
+                    ib%converge_on_chng .or. ib%converge_on_zero_diff)
+                if (valid) then
+                    residual = matmul(problem%a, x) - problem%b
+                    tolerance = 1.0d-7
+                    if (testcase == 3) tolerance = 1.0d-10
+                    valid = abs(norm2(residual) - expected_norm) < tolerance
+                    valid = valid .and. maxval(abs(f - residual)) < tolerance
+                    select case (testcase)
+                    case (1, 3)
+                        valid = valid .and. &
+                            maxval(abs(x - target)) < 1.0d-5
+                    case (2)
+                        valid = valid .and. &
+                            abs(x(1) + 2.0d0 * x(2) - 3.0d0) < tolerance
+                    case (4)
+                        valid = valid .and. maxval(abs(x - initial)) < tolerance
+                    end select
+                end if
+                if (.not.valid) then
+                    check = .false.
+                    print *, "Least-squares QR case/mode failed:", &
+                        testcase, mode
+                    print *, "Solution:", x, " residual:", f
+                end if
+            end do
+        end do
+    end function
+
+! ------------------------------------------------------------------------------
+    subroutine test_least_squares_empty()
+        !! Checks that empty systems are rejected before the LAPACK calls.
+        type(vecfcn_helper) :: equations
+        type(least_squares_solver) :: solver
+        procedure(vecfcn), pointer :: fcn
+        real(real64) :: x(0), f(0)
+
+        fcn => least_squares_linear_fcn
+        call equations%set_fcn(fcn, 0, 0)
+        call solver%solve(equations, x, f)
+    end subroutine
 
 ! ------------------------------------------------------------------------------
     function test_least_squares_1() result(check)

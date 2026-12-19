@@ -71,6 +71,9 @@ program main
         if (.not.rst) stop -1
         stop
     end if
+    if (test_name == "least_squares_empty") then
+        call test_least_squares_empty()
+    end if
     if (test_name == "newton_invalid_scale" .or. &
         test_name == "newton_nan_scale" .or. &
         test_name == "newton_invalid_fold" .or. &
@@ -116,6 +119,9 @@ program main
     if (.not.rst) overall = .false.
 
     rst = test_least_squares_2()
+    if (.not.rst) overall = .false.
+
+    rst = test_least_squares_qr()
     if (.not.rst) overall = .false.
 
     call test_least_squares_3()

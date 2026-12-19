@@ -231,9 +231,11 @@ include every finite-difference or AD evaluation.
 ### Dense compiler results
 
 Measured on the same machine and toolchains as the sparse comparison above,
-using NONLIN `acbef37` plus this harness and the same LINALG, autodiff,
-ARPACK and oneMKL revisions. `RelWithDebInfo` used GNU `-O2 -g` and IFX
-`/O2 /debug:full`; static libraries, IPO disabled, one OpenMP and one
+using the same LINALG, autodiff, ARPACK and oneMKL revisions. Except for
+least squares, the measurements use NONLIN `acbef37` plus this harness;
+least squares uses `3f78f68` plus the LAPACK QR changes. `RelWithDebInfo`
+used GNU `-O2 -g` and IFX `/O2 /debug:full`; static libraries, IPO disabled,
+one OpenMP and one
 sequential MKL thread. IFX emitted an existing warning that `/qopenmp` was
 ignored; its compile also included `/Qopenmp` and `-Qiopenmp`. Compiler
 defaults and different runtime implementations remain part of the comparison.
@@ -249,13 +251,15 @@ ranged from 35.269 to 40.856 ms. These are not universal rankings.
 |---|---:|---:|---:|---:|---:|---:|
 | Newton | 0.720 | 1.143 | 1.799 | 1.113 | 1.280 | 3.314 |
 | Quasi-Newton | 2.184 | 1.991 | 2.266 | 2.212 | 2.273 | 3.302 |
-| Least squares | 14.296 | 14.944 | 16.873 | 10.891 | 10.878 | 15.878 |
+| Least squares | 4.249 | 4.941 | 6.696 | 4.601 | 4.739 | 10.163 |
 | Continuation, fixed | 6.044 | 7.062 | 10.111 | 6.700 | 6.910 | 15.730 |
 | Continuation, pseudo | 30.304 | 35.439 | 52.396 | 33.670 | 35.679 | 75.577 |
 
 Across both compilers and all derivative modes, the largest checked root
 residual was `4.889e-10` (pseudo/FD IFX) and largest solution error was
-`3.309e-10`. Each solve used 4 Newton iterations, 7 quasi-Newton iterations,
+`3.309e-10`. The updated least-squares runs had maximum checked residual
+`5.5511e-17` and zero reported maximum solution error. Each 128-variable
+solve used 4 Newton iterations, 7 quasi-Newton iterations,
 6 least-squares iterations, 15 fixed-continuation iterations or 38
 pseudo-continuation iterations. Their reported Jacobian counts were
 respectively 4, 2, 6, 15 and 72. Least-squares analytic and FD runs reported
@@ -310,6 +314,40 @@ Across all constrained timing runs, the largest root solution error was
 maximum solution error and unscaled projected-gradient norm at most
 `1.111e-16`, with maximum residual `0.292`. The largest discrepancy between
 returned and independently recomputed residuals was `5.552e-17`.
+
+### Least-squares LAPACK QR results
+
+The solver uses `DGEQP3` for pivoted QR and `DORMQR` for the transformed
+residual, while retaining MINPACK's original-column scaling, permutation
+mapping, initial step factor, `lmpar`, and `lmsolve`. Rank decisions still
+depend on exact zero diagonals of the computed triangular factor.
+Rank-deficient problems can have non-unique solutions, and different LAPACK
+implementations or factorization methods may choose different solutions.
+
+Additional analytic-Jacobian timings use the same setup and compiler order
+as the dense table. Each entry is the median of three process means after
+warm-up, averaging 50 solves at 16 variables or two at 512. Units are
+milliseconds per solve; ranges are the minimum and maximum process means.
+
+| Variables | GNU median (range) | IFX median (range) |
+|---|---:|---:|
+| 16 | 0.070 (0.061--0.077) | 0.068 (0.067--0.072) |
+| 512 | 177.218 (167.587--180.698) | 189.445 (183.378--189.623) |
+
+All runs passed their independent solution and residual checks. IFX's
+128-variable analytic process means ranged from 4.586 to 5.855 ms,
+illustrating shared-machine noise. The 512-variable GNU run used six
+iterations, six residual evaluations and six Jacobians per solve; IFX
+reported seven iterations, seven residual evaluations and six Jacobians.
+
+VTune 2026.7 software sampling of 500 analytic 128-variable solves
+attributed 1.910 seconds of 2.449 seconds sampled GNU process CPU to
+`dgeqp3`, and 0.092 seconds to `dormqr`. IFX sampled 2.329 seconds in
+`dgeqp3` and 0.092 seconds in `dormqr` out of 2.958 seconds process CPU.
+IFX also sampled 0.246 seconds in a floating-point classification routine.
+These process samples include setup, warm-up and result checks, and are not
+solver-only wall times. Missing system symbols and unavailable hardware
+counters limit attribution.
 
 ### Constrained-solver profiles
 
@@ -368,16 +406,11 @@ used the same solve path before the final additional post-solve checks.
 |---|---:|---|---|
 | Newton | 4000 | `dgetrf` 1.526 s; LU wrapper 0.308 s | `dgetrf` 1.455 s; floating-point classification 0.874 s |
 | Quasi-Newton | 1800 | `dgeqrf` 0.791 s; `dorgqr` 0.569 s | `dgeqrf` 1.201 s; `dorgqr` 0.567 s |
-| Least squares | 250 | `lmfactor` 3.544 s | `lmfactor` 2.654 s |
 | Continuation, fixed | 500 | `dgelsy` 2.935 s | `dgelsy` 3.252 s |
 | Continuation, pseudo | 100 | `dgelsy` 3.119 s | `dgelsy` 3.353 s |
 
 Promising follow-up experiments, subject to accuracy and stability testing:
 
-- Investigate the unblocked pivoted QR in `lmfactor`; compare a suitable
-  pivoted LAPACK QR implementation while preserving MINPACK's factor,
-  permutation, and scaling semantics. It dominates the sampled least-squares
-  workload, but its relative cost may differ for other matrix shapes.
 - Examine repeated QR formation/updates in quasi-Newton and constrained
   solves and repeated `dgelsy` factorizations in both continuation modes.
   Fewer factorizations or reuse may change rank handling or convergence.

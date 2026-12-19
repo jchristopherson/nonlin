@@ -77,6 +77,16 @@ add_test(
     COMMAND $<TARGET_FILE:nonlin_test> constrained_projected_gradient
 )
 set_tests_properties(nonlin_constrained_projected_gradient PROPERTIES TIMEOUT 30)
+add_test(
+    NAME nonlin_least_squares_empty
+    WORKING_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
+    COMMAND ${CMAKE_COMMAND}
+        "-DTEST_EXECUTABLE=$<TARGET_FILE:nonlin_test>"
+        "-DTEST_ARGUMENT=least_squares_empty"
+        "-DEXPECTED_ERROR=201"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_error_stop.cmake"
+)
+set_tests_properties(nonlin_least_squares_empty PROPERTIES TIMEOUT 30)
 add_executable(nonlin_test_sparse_solver nonlin_test_sparse_solver.f90)
 target_link_libraries(nonlin_test_sparse_solver nonlin)
 foreach(case root nonlinear no_line_search backtrack linear large_sparse reuse
