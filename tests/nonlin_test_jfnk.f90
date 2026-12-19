@@ -279,6 +279,8 @@ program nonlin_test_jfnk
                 call require(products > 0, "missing JVP diagnostics")
             end if
             call require(ib%jacobian_count == 0, "unexpected Jacobian")
+            if (ib%fcn_count /= real_calls + ad_calls) &
+                print *, "reported, real, AD evaluations:", ib%fcn_count, real_calls, ad_calls
             call require(ib%fcn_count == real_calls + ad_calls, &
                 "function evaluation count incorrect")
             if (test_name == "preconditioner") &
@@ -312,6 +314,8 @@ program nonlin_test_jfnk
                 call solver%solve(fcn, xx, ff, ib)
                 call require(ib%converge_on_fcn .and. &
                     maxval(abs(ff)) < 1.0d-8, "large AD solve failed")
+                if (ib%fcn_count /= ad_calls) &
+                    print *, "reported, AD evaluations:", ib%fcn_count, ad_calls
                 call require(ib%fcn_count == ad_calls, &
                     "large AD count incorrect")
             end block
