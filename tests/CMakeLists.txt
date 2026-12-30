@@ -166,29 +166,16 @@ set_tests_properties(nonlin_jacobian_threads PROPERTIES
     ENVIRONMENT "OMP_DYNAMIC=FALSE;OMP_THREAD_LIMIT=8"
 )
 
-if (${BUILD_SHARED_LIBS} AND WIN32)
-    add_custom_command(
-        TARGET nonlin_test_jfnk
-        POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy
-        $<TARGET_RUNTIME_DLLS:nonlin_test_jfnk>
-        $<TARGET_FILE_DIR:nonlin_test_jfnk>
-        COMMAND_EXPAND_LISTS
-    )
-    add_custom_command(
-        TARGET nonlin_test_sparse_solver
-        POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy
-        $<TARGET_RUNTIME_DLLS:nonlin_test_sparse_solver>
-        $<TARGET_FILE_DIR:nonlin_test_sparse_solver>
-        COMMAND_EXPAND_LISTS
-    )
-    add_custom_command(
-        TARGET nonlin_test
-        POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy 
-        $<TARGET_RUNTIME_DLLS:nonlin_test> 
-        $<TARGET_FILE_DIR:nonlin_test>
-        COMMAND_EXPAND_LISTS
-    )
+add_test(
+    NAME nonlin_copy_runtime_dlls
+    COMMAND ${CMAKE_COMMAND}
+        "-DCOPY_SCRIPT=${PROJECT_SOURCE_DIR}/configure/copy_runtime_dlls.cmake"
+        "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/copy_runtime_dlls_test"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/test_copy_runtime_dlls.cmake"
+)
+
+if (BUILD_SHARED_LIBS AND WIN32)
+    foreach(target nonlin_test_jfnk nonlin_test_sparse_solver nonlin_test)
+        nonlin_copy_runtime_dlls(${target})
+    endforeach()
 endif()

@@ -52,13 +52,11 @@ target_link_libraries(polynomial_roots_example nonlin)
 add_executable(continuation_example nonlin_continuation_example.f90)
 target_link_libraries(continuation_example nonlin)
 
-if (${BUILD_SHARED_LIBS} AND WIN32)
-    add_custom_command(
-        TARGET quasi_newton_example
-        POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy 
-        $<TARGET_RUNTIME_DLLS:quasi_newton_example> 
-        $<TARGET_FILE_DIR:quasi_newton_example>
-        COMMAND_EXPAND_LISTS
-    )
+if (BUILD_SHARED_LIBS AND WIN32)
+    foreach(target quasi_newton_example least_squares_example poly_fit_example
+        nm_opt_example newton_example newton_example_jacobian brent_example
+        bfgs_example simple_bfgs_example newton_1d_example newton_example_2
+        polynomial_roots_example continuation_example)
+        nonlin_copy_runtime_dlls(${target})
+    endforeach()
 endif()

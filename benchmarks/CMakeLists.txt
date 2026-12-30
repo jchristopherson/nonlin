@@ -21,34 +21,10 @@ add_executable(bfgs_product_benchmark bfgs_product_benchmark.f90)
 target_link_libraries(bfgs_product_benchmark PRIVATE nonlin benchmark_clock)
 
 if (BUILD_SHARED_LIBS AND WIN32)
-    add_custom_command(
-        TARGET sparse_newton_benchmark POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_RUNTIME_DLLS:sparse_newton_benchmark>
-        $<TARGET_FILE_DIR:sparse_newton_benchmark>
-        COMMAND_EXPAND_LISTS
-    )
-    add_custom_command(
-        TARGET dense_solver_benchmark POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_RUNTIME_DLLS:dense_solver_benchmark>
-        $<TARGET_FILE_DIR:dense_solver_benchmark>
-        COMMAND_EXPAND_LISTS
-    )
-    add_custom_command(
-        TARGET other_solver_benchmark POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_RUNTIME_DLLS:other_solver_benchmark>
-        $<TARGET_FILE_DIR:other_solver_benchmark>
-        COMMAND_EXPAND_LISTS
-    )
-    add_custom_command(
-        TARGET bfgs_product_benchmark POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_RUNTIME_DLLS:bfgs_product_benchmark>
-        $<TARGET_FILE_DIR:bfgs_product_benchmark>
-        COMMAND_EXPAND_LISTS
-    )
+    foreach(target sparse_newton_benchmark dense_solver_benchmark
+        other_solver_benchmark bfgs_product_benchmark)
+        nonlin_copy_runtime_dlls(${target})
+    endforeach()
 endif()
 
 if (BUILD_TESTING)
