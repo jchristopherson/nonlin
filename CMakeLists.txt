@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 project(
     nonlin
     LANGUAGES Fortran
-    VERSION 3.2.0
+    VERSION 3.2.1
 )
 set(CMAKE_Fortran_STANDARD 2018)
 set(CMAKE_Fortran_STANDARD_REQUIRED TRUE)
@@ -13,6 +13,19 @@ add_subdirectory(configure)
 
 # Source
 add_subdirectory(src)
+
+if (WIN32 AND BUILD_SHARED_LIBS)
+  function(nonlin_copy_runtime_dlls target)
+    add_custom_command(
+      TARGET ${target} POST_BUILD
+      COMMAND ${CMAKE_COMMAND}
+        "-DDLLS=$<TARGET_RUNTIME_DLLS:${target}>"
+        "-DDESTINATION=$<TARGET_FILE_DIR:${target}>"
+        -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/configure/copy_runtime_dlls.cmake"
+      VERBATIM
+    )
+  endfunction()
+endif()
 
 # Installation Instructions
 install(

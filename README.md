@@ -94,7 +94,7 @@ cmake --build build-cmake --parallel
 ctest --test-dir build-cmake --output-on-failure
 ```
 
-`build-cmake` keeps CMake output separate from FPM's `build` directory. CMake uses installed `linalg` (version 3.0.0 or newer) and `autodiff` (version 1.0.0 or newer) packages when found; otherwise it downloads and builds them. Tests also require `fortran_test_helper`, which is fetched when necessary. Transitive dependencies may also be downloaded on the first configuration.
+`build-cmake` keeps CMake output separate from FPM's `build` directory. CMake uses installed `linalg` (version 4.2.1 or newer) and `autodiff` (version 1.1.0 or newer) packages when found; otherwise it downloads and builds them. Tests also require `fortran_test_helper`, which is fetched when necessary. Transitive dependencies may also be downloaded on the first configuration.
 
 | CMake Option | Purpose |
 | --- | --- |
@@ -123,7 +123,7 @@ The installation includes libraries, Fortran module files, and CMake/pkg-config 
 
 ### FPM
 
-The supplied manifest declares the Fortran dependencies and OpenMP support. FPM downloads the Git dependencies and enables compiler-appropriate OpenMP flags automatically. NONLIN links against `blas` and `lapack`, and the current `linalg` dependency also links against `arpack`; install these first and make their library directories visible to the linker. A library-only build can succeed without these libraries, but linking tests or applications requires them.
+The supplied manifest pins `linalg` to v4.2.1, `autodiff` to v1.1.0, and the test helper to v1.0.1. FPM downloads these Git dependencies and enables compiler-appropriate OpenMP flags automatically. NONLIN links against `blas` and `lapack`, and the `linalg` dependency also links against `arpack`; install these first and make their library directories visible to the linker. A library-only build can succeed without these libraries, but linking tests or applications requires them.
 
 ```sh
 fpm build --profile release --build-dir build-fpm

@@ -1,38 +1,41 @@
-# Locate the source directory
-set(dir ${CMAKE_CURRENT_SOURCE_DIR})
-
 # Define the NONLIN source files
 set(NONLIN_SOURCES
-    ${dir}/nonlin.f90
-    ${dir}/nonlin_error_handling.f90
-    ${dir}/nonlin_multi_eqn_mult_var.f90
-    ${dir}/nonlin_single_var.f90
-    ${dir}/nonlin_multi_var.f90
-    ${dir}/nonlin_types.f90
-    ${dir}/nonlin_least_squares.f90
-    ${dir}/nonlin_linesearch.f90
-    ${dir}/nonlin_optimize.f90
-    ${dir}/nonlin_solve.f90
-    ${dir}/nonlin_helper.f90
-    ${dir}/nonlin_polynomials.f90
-    ${dir}/nonlin_simple.f90
-    ${dir}/nonlin_continuation.f90
-    ${dir}/nonlin_sparse_solve.f90
-    ${dir}/nonlin_jfnk.f90
+    nonlin.f90
+    nonlin_error_handling.f90
+    nonlin_multi_eqn_mult_var.f90
+    nonlin_single_var.f90
+    nonlin_multi_var.f90
+    nonlin_types.f90
+    nonlin_least_squares.f90
+    nonlin_linesearch.f90
+    nonlin_optimize.f90
+    nonlin_solve.f90
+    nonlin_helper.f90
+    nonlin_polynomials.f90
+    nonlin_simple.f90
+    nonlin_continuation.f90
+    nonlin_sparse_solve.f90
+    nonlin_jfnk.f90
 )
-set(NONLIN_SOURCES ${NONLIN_SOURCES} PARENT_SCOPE)
 
-# Dependecies
+# Dependencies
 include(FetchContent)
-find_package(linalg 4.1 QUIET)
-find_package(autodiff 1.1 QUIET)
+find_package(linalg 4.2.1 QUIET)
+find_package(autodiff 1.1.0 QUIET)
 find_package(OpenMP REQUIRED COMPONENTS Fortran)
+
+set(_NONLIN_BUILD_TESTING ${BUILD_TESTING})
+set(BUILD_TESTING OFF)
+set(BUILD_LINALG_EXAMPLES OFF)
+set(BUILD_LINALG_BENCHMARKS OFF)
+set(BUILD_AUTODIFF_EXAMPLES OFF)
 
 if (NOT linalg_FOUND)
     message(STATUS "LINALG could not be found.  A reference version will be employed.")
     FetchContent_Declare(
         linalg
         GIT_REPOSITORY "https://github.com/jchristopherson/linalg"
+        GIT_TAG "v4.2.1"
     )
     FetchContent_MakeAvailable(linalg)
     set(LINALG_LIBRARIES linalg)
@@ -47,7 +50,7 @@ if (NOT autodiff_FOUND)
     FetchContent_Declare(
         autodiff
         GIT_REPOSITORY "https://github.com/jchristopherson/autodiff"
-        GIT_TAG "main"
+        GIT_TAG "v1.1.0"
     )
     FetchContent_MakeAvailable(autodiff)
     if(WIN32 AND CMAKE_Fortran_COMPILER_ID MATCHES "^Intel(LLVM)?$")
@@ -60,33 +63,18 @@ else()
     set(BUILD_AUTODIFF FALSE)
 endif()
 
+set(BUILD_TESTING ${_NONLIN_BUILD_TESTING})
+unset(_NONLIN_BUILD_TESTING)
+
 add_library(${PROJECT_NAME} ${NONLIN_SOURCES})
 target_link_libraries(
     ${PROJECT_NAME}
     PUBLIC
     ${LINALG_LIBRARIES}
     ${AUTODIFF_LIBRARIES}
+    OpenMP::OpenMP_Fortran
 )
-if (OpenMP_Fortran_FOUND)
-    target_link_libraries(${PROJECT_NAME} PUBLIC OpenMP::OpenMP_Fortran)
-    target_compile_definitions(${PROJECT_NAME} PRIVATE USEOPENMP=1)
-
-    if (CMAKE_Fortran_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
-        target_compile_options(${PROJECT_NAME} PUBLIC $<$<COMPILE_LANGUAGE:Fortran>:-fopenmp>)
-        target_link_options(${PROJECT_NAME} PUBLIC $<$<LINK_LANGUAGE:Fortran>:-fopenmp>)
-    elseif (CMAKE_Fortran_COMPILER_ID MATCHES "Intel|IntelLLVM")
-        if (WIN32)
-            target_compile_options(${PROJECT_NAME} PUBLIC $<$<COMPILE_LANGUAGE:Fortran>:/Qopenmp>)
-            target_link_options(${PROJECT_NAME} PUBLIC $<$<LINK_LANGUAGE:Fortran>:/Qopenmp>)
-        else()
-            target_compile_options(${PROJECT_NAME} PUBLIC $<$<COMPILE_LANGUAGE:Fortran>:-qopenmp>)
-            target_link_options(${PROJECT_NAME} PUBLIC $<$<LINK_LANGUAGE:Fortran>:-qopenmp>)
-        endif()
-    elseif (MSVC)
-        target_compile_options(${PROJECT_NAME} PUBLIC $<$<COMPILE_LANGUAGE:Fortran>:/openmp>)
-        target_link_options(${PROJECT_NAME} PUBLIC $<$<LINK_LANGUAGE:Fortran>:/openmp>)
-    endif()
-endif()
+target_compile_definitions(${PROJECT_NAME} PRIVATE USEOPENMP=1)
 
 set_target_properties(
     ${PROJECT_NAME}
@@ -96,10 +84,6 @@ set_target_properties(
 )
 
 set(NONLIN_MOD_DIR ${CMAKE_CURRENT_BINARY_DIR}/mod_files/)
-if (NOT EXISTS "${NONLIN_MOD_DIR}")
-    file(MAKE_DIRECTORY "${NONLIN_MOD_DIR}")
-endif()
-
 set_target_properties(
     ${PROJECT_NAME} PROPERTIES
     Fortran_MODULE_DIRECTORY ${NONLIN_MOD_DIR}
@@ -119,46 +103,18 @@ install(
 )
 install(DIRECTORY ${NONLIN_MOD_DIR} DESTINATION ${CMAKE_INSTALL_MODULEDIR})
 
-if (${BUILD_SHARED_LIBS})
-    if (${BUILD_LINALG})
-        install(TARGETS ${LINALG_LIBRARIES}
-            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        )
-    endif()
+if (BUILD_LINALG)
+    install(TARGETS linalg
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
+endif()
 
-    if (${BUILD_AUTODIFF})
-        install(TARGETS ${AUTODIFF_LIBRARIES}
-            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        )
-    endif()
-
-    if (${BUILD_LAPACK_BLAS})
-        install(TARGETS ${BLAS_LIBRARIES} ${LAPACK_LIBRARIES}
-            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        )
-    endif()
-else()
-    if (${BUILD_LINALG})
-        install(TARGETS ${LINALG_LIBRARIES}
-            RUNTIME DESTINATION ${CMAKE_INSTALL_LIBDIR}
-            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        )
-    endif()
-
-    if (${BUILD_AUTODIFF})
-        install(TARGETS ${AUTODIFF_LIBRARIES}
-            RUNTIME DESTINATION ${CMAKE_INSTALL_LIBDIR}
-            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        )
-    endif()
-
-    if (${BUILD_LAPACK_BLAS})
-        install(TARGETS ${BLAS_LIBRARIES} ${LAPACK_LIBRARIES}
-            RUNTIME DESTINATION ${CMAKE_INSTALL_LIBDIR}
-            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        )
-    endif()
+if (BUILD_AUTODIFF)
+    install(TARGETS autodiff
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
 endif()

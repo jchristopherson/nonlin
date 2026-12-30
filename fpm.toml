@@ -1,5 +1,5 @@
 name = "nonlin"
-version = "3.2.0"
+version = "3.2.1"
 license = "MIT"
 author = "Jason Christopherson"
 maintainer = "Jason Christopherson"
@@ -7,16 +7,13 @@ copyright = "Copyright 2017-2026, Jason Christopherson"
 description = "A library that provides routines to compute the solutions to systems of nonlinear equations."
 homepage = "https://github.com/jchristopherson/nonlin"
 
-[library]
-source-dir = "src"
-
 [dependencies]
-linalg = { git = "https://github.com/jchristopherson/linalg" }
-autodiff = { git = "https://github.com/jchristopherson/autodiff" }
+linalg = { git = "https://github.com/jchristopherson/linalg", tag = "v4.2.1" }
+autodiff = { git = "https://github.com/jchristopherson/autodiff", tag = "v1.1.0" }
 openmp = "*"
 
 [dev-dependencies]
-fortran_test_helper = { git = "https://github.com/jchristopherson/fortran_test_helper" }
+fortran_test_helper = { git = "https://github.com/jchristopherson/fortran_test_helper", tag = "v1.0.1" }
 
 [install]
 library = true
