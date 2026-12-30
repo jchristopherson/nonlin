@@ -408,7 +408,7 @@ contains
         real(real64), parameter :: factor = 1.0d2
 
         ! Local Variables
-        logical :: xcnvrg, fcnvrg, check, cg
+        logical :: xcnvrg, fcnvrg, check, cg, stop_requested
         integer :: i, k, nvar, neqn, neval, iter, njac, maxeval, flag, lflag, lsmax
         real(real64) :: ftol, xtol, rtol, forcing, f, fold, test, rnorm, &
             xnorm, fnorm, nan, slope, previous_norm, current_norm, ratio
@@ -604,6 +604,15 @@ contains
                 end if
                 if (present(ib)) then
                     call ib%log_iteration(fnorm, xnorm, nan)
+                end if
+                if (this%get_require_residual_convergence() .and. &
+                    .not.this%use_adaptive_forcing) check = fcnvrg
+                call this%report_iteration(iter, x, fvec, stop_requested, args)
+                if (stop_requested .and. .not.(check .and. fcnvrg)) then
+                    if (present(ib)) ib%stopped_by_monitor = .true.
+                    xcnvrg = .false.
+                    flag = 1
+                    exit
                 end if
                 if (check) then
                     if (this%use_adaptive_forcing .and. .not.fcnvrg) then

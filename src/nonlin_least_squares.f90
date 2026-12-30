@@ -187,7 +187,8 @@ contains
         real(real64), parameter :: one = 1.0d0
 
         ! Local Variables
-        logical :: xcnvrg, fcnvrg, gcnvrg
+        logical :: xcnvrg, fcnvrg, gcnvrg, stop_requested, require_fcn, &
+            rank_deficient
         integer :: i, neqn, nvar, flag, neval, iter, j, l, maxeval, &
             njac, lwork, info
         integer, allocatable, dimension(:) :: jpvt
@@ -213,6 +214,9 @@ contains
         gtol = this%get_gradient_tolerance()
         maxeval = this%get_max_fcn_evals()
         eps = epsilon(eps)
+        require_fcn = this%get_require_residual_convergence()
+        stop_requested = .false.
+        rank_deficient = .false.
         if (present(ib)) then
             call ib%initialize(maxeval)
         end if
@@ -276,6 +280,12 @@ contains
             go to 900
         end if
         fnorm = norm2(fvec)
+        if (require_fcn) then
+            if (maxval(abs(fvec)) < ftol) then
+                fcnvrg = .true.
+                go to 900
+            end if
+        end if
 
         ! Process
         par = zero
@@ -299,6 +309,10 @@ contains
             call dgeqp3(neqn, nvar, jac, neqn, jpvt, tau, lapwork, &
                 lwork, info)
             if (info /= 0) error stop "DGEQP3 factorization failed"
+
+            ! Column pivoting orders the diagonal of R by magnitude
+            rank_deficient = abs(jac(nvar,nvar)) <= &
+                real(neqn, real64) * eps * abs(jac(1,1))
 
             ! On the first iteration, scale the problem according to the norms
             ! of each of the columns of the initial Jacobian
@@ -338,6 +352,8 @@ contains
             ! Test for convergence of the gradient norm
             if (gnorm <= gtol) then
                 gcnvrg = .true.
+                ! A stationary point is not a root
+                if (require_fcn) flag = NL_CONVERGENCE_ERROR
                 exit
             end if
 
@@ -425,10 +441,22 @@ contains
                 if (present(ib)) then
                     call ib%log_iteration(fnorm1, delta, gnorm)
                 end if
-                if (abs(actred) <= ftol .and. prered <= ftol .and. &
-                    half * ratio <= one) fcnvrg = .true.
-                if (delta <= xtol * xnorm) xcnvrg = .true.
+                if (require_fcn) then
+                    ! Only the residual is accepted.  A stalled iteration is
+                    ! caught by the stringent tolerance tests below.
+                    fcnvrg = maxval(abs(fvec)) < ftol
+                else
+                    if (abs(actred) <= ftol .and. prered <= ftol .and. &
+                        half * ratio <= one) fcnvrg = .true.
+                    if (delta <= xtol * xnorm) xcnvrg = .true.
+                end if
+                call this%report_iteration(neval - 1, x, fvec, &
+                    stop_requested, args)
                 if (fcnvrg .or. xcnvrg) exit
+                if (stop_requested) then
+                    flag = NL_CONVERGENCE_ERROR
+                    exit
+                end if
 
                 ! Tests for termination and stringent tolerances
                 if (neval >= maxeval) flag = NL_CONVERGENCE_ERROR
@@ -459,6 +487,8 @@ contains
             ib%converge_on_fcn = fcnvrg
             ib%converge_on_chng = xcnvrg
             ib%converge_on_zero_diff = gcnvrg
+            ib%singular_jacobian = rank_deficient
+            ib%stopped_by_monitor = stop_requested .and. flag /= 0
         end if
 
         ! Check for convergence issues
@@ -628,7 +658,7 @@ contains
                 temp = wa1(j)
                 jp1 = j + 1
                 if (n < jp1) cycle
-                wa1 = wa1 - r(1:n,j) * temp
+                wa1(jp1:n) = wa1(jp1:n) - r(jp1:n,j) * temp
             end do ! LINE 210
             temp = norm2(wa1)
             parc = ((fp / delta) / temp) / temp
@@ -946,7 +976,7 @@ contains
 
         ! Local Variables
         logical :: converged, xcnvrg, fcnvrg, gcnvrg, accepted, trust_step
-        logical :: small_step, small_reduction
+        logical :: small_step, small_reduction, stop_requested
         integer :: k, neqn, nvar, neval, iter, njac, maxeval, flag
         real(real64) :: xnorm, fnorm, gnorm, factor, fnewnorm, ftol, gtol, &
             xtol, actred, prered, rho, delta, stepscale, dderiv
@@ -961,6 +991,7 @@ contains
         gcnvrg = .false.
         small_step = .false.
         small_reduction = .false.
+        stop_requested = .false.
         neqn = fcn%get_equation_count()
         nvar = fcn%get_variable_count()
         neval = 0
@@ -1025,6 +1056,15 @@ contains
         delta = this%get_trust_region_radius()
         iter = 1
         outer : do
+            if (this%get_require_residual_convergence()) then
+                if (maxval(abs(fvec)) < ftol) then
+                    converged = .true.
+                    fcnvrg = .true.
+                    exit outer
+                end if
+            end if
+            if (stop_requested) exit outer
+
             ! Evaluate the Jacobian
             call fcn%jacobian(x, jac, fv = fvec, args = args)
             njac = njac + 1
@@ -1041,6 +1081,8 @@ contains
             end if
 
             if (gnorm <= gtol) then
+                ! A stationary point is not necessarily a root
+                if (this%get_require_residual_convergence()) exit outer
                 converged = .true.
                 if (small_step) then
                     xcnvrg = .true.
@@ -1145,6 +1187,7 @@ contains
             if (present(ib)) then
                 call ib%log_iteration(fnewnorm, xnorm, gnorm)
             end if
+            call this%report_iteration(neval - 1, x, fvec, stop_requested, args)
             small_step = accepted .and. xnorm <= xtol
             small_reduction = accepted .and. trust_step .and. &
                 abs(actred) <= ftol .and. abs(prered) <= ftol .and. &
@@ -1160,6 +1203,7 @@ contains
             ib%converge_on_fcn = fcnvrg
             ib%converge_on_chng = xcnvrg
             ib%converge_on_zero_diff = gcnvrg
+            ib%stopped_by_monitor = stop_requested .and. .not.converged
         end if
 
         ! Check for convergence issues

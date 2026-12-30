@@ -43,14 +43,19 @@ module nonlin_continuation
         real(real64), allocatable :: ls_matrix(:,:), ls_rhs(:), ls_work(:)
         integer :: ls_lwork = 0
         integer, allocatable :: pivots(:)
+        logical :: rank_deficient = .false.
     end type
 
     type, extends(equation_solver) :: continuation_solver
-        !! Adaptive parameter continuation for square nonlinear systems.
+        !! Adaptive parameter continuation for nonlinear systems with at least
+        !! as many equations as unknowns.  Overdetermined systems must be
+        !! consistent along the path, as the correction steps are solved in
+        !! the least-squares sense but the residual must still vanish.
         !! The default homotopy connects the initial guess x0 to the target
-        !! system F(x)=0. Its Jacobian uses vecfcn_helper, which selects an
-        !! analytic Jacobian, JVP, AD, or finite differences for the target
-        !! system.
+        !! system F(x)=0 and requires a square system; an overdetermined
+        !! system requires a custom homotopy. Its Jacobian uses
+        !! vecfcn_helper, which selects an analytic Jacobian, JVP, AD, or
+        !! finite differences for the target system.
         !! A custom homotopy must satisfy H(x0,0)=0 and H(x,1)=F(x).
         !!
         !! Fixed-parameter continuation is the default. Pseudo-arclength mode
@@ -88,19 +93,23 @@ module nonlin_continuation
 
 contains
 ! ------------------------------------------------------------------------------
-    subroutine cs_ensure_workspace(this, n)
+    subroutine cs_ensure_workspace(this, m, n)
         !! Allocate or resize solver-owned work arrays only when the problem
         !! dimension changes. The extra slot accommodates lambda and the
         !! augmented pseudo-arclength system.
         class(continuation_solver), intent(inout), target :: this
+        integer, intent(in) :: m
+            !! The number of equations.
         integer, intent(in) :: n
-        integer :: nw, info, rank
+            !! The number of variables.
+        integer :: mw, nw, info, rank
         real(real64) :: rank_tolerance, work_query(1)
 
+        mw = m + 1
         nw = n + 1
         if (allocated(this%m_workspace%x0)) then
             if (size(this%m_workspace%x0) == n .and. &
-                size(this%m_workspace%z) == nw) return
+                size(this%m_workspace%residual) == m) return
             deallocate(this%m_workspace%x0, this%m_workspace%xbase, &
                 this%m_workspace%trial_x, this%m_workspace%residual, &
                 this%m_workspace%trial_residual, this%m_workspace%direction, &
@@ -115,26 +124,26 @@ contains
         end if
 
         allocate(this%m_workspace%x0(n), this%m_workspace%xbase(n), &
-            this%m_workspace%trial_x(n), this%m_workspace%residual(n), &
-            this%m_workspace%trial_residual(n), this%m_workspace%direction(n))
+            this%m_workspace%trial_x(n), this%m_workspace%residual(m), &
+            this%m_workspace%trial_residual(m), this%m_workspace%direction(n))
         allocate(this%m_workspace%z(nw), this%m_workspace%tangent(nw), &
             this%m_workspace%predictor(nw), this%m_workspace%candidate(nw), &
             this%m_workspace%corrector_base(nw))
-        allocate(this%m_workspace%jacobian(n,n), &
-            this%m_workspace%lambda_jacobian(n))
-        allocate(this%m_workspace%augmented(nw,nw), this%m_workspace%rhs(nw), &
+        allocate(this%m_workspace%jacobian(m,n), &
+            this%m_workspace%lambda_jacobian(m))
+        allocate(this%m_workspace%augmented(mw,nw), this%m_workspace%rhs(mw), &
             this%m_workspace%delta(nw))
-        allocate(this%m_workspace%ls_matrix(nw,nw), &
-            this%m_workspace%ls_rhs(nw), this%m_workspace%pivots(nw))
+        allocate(this%m_workspace%ls_matrix(mw,nw), &
+            this%m_workspace%ls_rhs(max(mw,nw)), this%m_workspace%pivots(nw))
 
         ! Query the optimal DGELSY workspace once for the largest system used
-        ! by either mode, N+1 in the pseudo-arclength corrector.
+        ! by either mode, M+1 by N+1 in the pseudo-arclength corrector.
         this%m_workspace%ls_matrix = 0.0d0
         this%m_workspace%ls_rhs = 0.0d0
         this%m_workspace%pivots = 0
         rank_tolerance = epsilon(1.0d0)
-        call dgelsy(nw, nw, 1, this%m_workspace%ls_matrix, nw, &
-            this%m_workspace%ls_rhs, nw, this%m_workspace%pivots, &
+        call dgelsy(mw, nw, 1, this%m_workspace%ls_matrix, mw, &
+            this%m_workspace%ls_rhs, max(mw,nw), this%m_workspace%pivots, &
             rank_tolerance, rank, work_query, -1, info)
         if (info /= 0 .or. .not.ieee_is_finite(work_query(1))) &
             error stop NL_CONVERGENCE_ERROR
@@ -144,7 +153,8 @@ contains
 
 ! ------------------------------------------------------------------------------
     subroutine cs_solve_dgelsy(this, a, b, x, success)
-        !! Solve a square system using LAPACK DGELSY. Its complete orthogonal
+        !! Solve a linear system, in the least-squares sense if
+        !! overdetermined, using LAPACK DGELSY. Its complete orthogonal
         !! factorization returns a minimum-norm solution for rank-deficient
         !! systems; it cannot select a unique branch at a singular point.
         class(continuation_solver), intent(inout), target :: this
@@ -153,27 +163,30 @@ contains
         real(real64), intent(out), dimension(:) :: x
         logical, intent(out) :: success
 
-        integer :: n, rank, info
+        integer :: m, n, rank, info
         real(real64) :: rank_tolerance
 
-        n = size(b)
+        m = size(a,1)
+        n = size(a,2)
         success = .false.
-        if (size(a,1) /= n .or. size(a,2) /= n .or. size(x) /= n) return
-        if (size(this%m_workspace%ls_matrix,1) < n) return
+        if (size(b) /= m .or. size(x) /= n) return
+        if (size(this%m_workspace%ls_matrix,1) < m .or. &
+            size(this%m_workspace%ls_matrix,2) < n) return
 
         ! DGELSY interprets nonzero input pivot entries as pinned columns.
         ! Clear them before every solve so all columns are eligible to pivot.
-        this%m_workspace%ls_matrix(1:n,1:n) = a
+        this%m_workspace%ls_matrix(1:m,1:n) = a
         this%m_workspace%ls_rhs = 0.0d0
-        this%m_workspace%ls_rhs(1:n) = b
+        this%m_workspace%ls_rhs(1:m) = b
         this%m_workspace%pivots(1:n) = 0
         rank_tolerance = epsilon(1.0d0)
-        call dgelsy(n, n, 1, this%m_workspace%ls_matrix, &
+        call dgelsy(m, n, 1, this%m_workspace%ls_matrix, &
             size(this%m_workspace%ls_matrix,1), this%m_workspace%ls_rhs, &
             size(this%m_workspace%ls_rhs), this%m_workspace%pivots, &
             rank_tolerance, rank, this%m_workspace%ls_work, &
             this%m_workspace%ls_lwork, info)
         if (info /= 0) return
+        if (rank < min(m, n)) this%m_workspace%rank_deficient = .true.
         x = this%m_workspace%ls_rhs(1:n)
         success = all(ieee_is_finite(x))
     end subroutine
@@ -217,22 +230,24 @@ contains
             !! An optional argument to allow the user to communicate with the
             !! routine.
 
-        integer :: n, neval, njac, niter, maxeval
+        integer :: m, n, neval, njac, niter, maxeval
         integer :: corrector_iteration, backtrack_iteration
         real(real64) :: lambda, target_lambda, step, alpha, residual_norm
-        real(real64) :: trial_norm, ftol, nan
+        real(real64) :: trial_norm, ftol, nan, merit
         logical :: corrected, accepted, reached_end
-        logical :: qr_success
+        logical :: qr_success, stop_requested
         type(continuation_workspace), pointer :: work
         real(real64), pointer :: x0(:), xbase(:), trial_x(:), residual(:)
         real(real64), pointer :: trial_residual(:), jac(:,:), direction(:)
 
         ! Initialize statistics before validating inputs.
         n = fcn%get_variable_count()
+        m = fcn%get_equation_count()
         neval = 0
         njac = 0
         niter = 0
         reached_end = .false.
+        stop_requested = .false.
         maxeval = this%get_max_fcn_evals()
         ftol = this%get_fcn_tolerance()
         nan = ieee_value(0.0_real64, ieee_quiet_nan)
@@ -240,15 +255,16 @@ contains
             call ib%initialize(maxeval)
         end if
 
-        ! This continuation method follows a square system from the supplied
+        ! This continuation method follows the system from the supplied
         ! initial point, which also anchors the default homotopy.
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
-        if (n /= fcn%get_equation_count()) error stop NL_INVALID_INPUT_ERROR
+        if (n > m) error stop NL_UNDERDEFINED_PROBLEM_ERROR
         if (size(x) /= n) error stop 3
-        if (size(fvec) /= n) error stop 4
+        if (size(fvec) /= m) error stop 4
 
-        call this%ensure_workspace(n)
+        call this%ensure_workspace(m, n)
         work => this%m_workspace
+        work%rank_deficient = .false.
         x0 => work%x0
         xbase => work%xbase
         trial_x => work%trial_x
@@ -295,9 +311,12 @@ contains
                 if (.not.qr_success) exit
 
                 ! Backtrack until the corrector reduces the homotopy residual.
+                ! A least-squares step need only reduce the 2-norm.
                 accepted = .false.
                 alpha = 1.0d0
                 trial_norm = residual_norm
+                merit = residual_norm
+                if (m > n) merit = norm2(residual)
                 do backtrack_iteration = 1, 12
                     if (neval >= maxeval) exit
                     trial_x = x + alpha * direction
@@ -310,7 +329,8 @@ contains
                     neval = neval + 1
                     if (all(ieee_is_finite(trial_residual))) then
                         trial_norm = maxval(abs(trial_residual))
-                        if (trial_norm < residual_norm) then
+                        if (m > n) trial_norm = norm2(trial_residual)
+                        if (trial_norm < merit) then
                             x = trial_x
                             residual = trial_residual
                             accepted = .true.
@@ -323,12 +343,21 @@ contains
                 if (present(ib)) then
                     call ib%log_iteration(trial_norm, nan, nan)
                 end if
+                call this%report_iteration(niter, x, residual, &
+                    stop_requested, args)
+                if (stop_requested) exit
                 if (.not.accepted) exit
                 if (maxval(abs(residual)) <= ftol) then
                     corrected = .true.
                     exit
                 end if
             end do
+
+            if (stop_requested) then
+                ! The stop is honoured unless this step completed the path
+                if (.not.(corrected .and. target_lambda >= 1.0d0)) exit
+                stop_requested = .false.
+            end if
 
             if (corrected) then
                 lambda = target_lambda
@@ -356,6 +385,8 @@ contains
             ib%converge_on_fcn = reached_end
             ib%converge_on_chng = .false.
             ib%converge_on_zero_diff = .false.
+            ib%singular_jacobian = work%rank_deficient
+            ib%stopped_by_monitor = stop_requested
         end if
     end subroutine
 
@@ -370,13 +401,14 @@ contains
         type(iteration_behavior), intent(out), optional :: ib
         class(*), intent(in), optional :: args
 
-        integer :: n, neval, njac, niter, maxeval
+        integer :: m, n, neval, njac, niter, maxeval
         integer :: corrector_iteration, backtrack_iteration
         real(real64) :: ftol, xtol, ds, lambda_tol, lambda, ds_used
         real(real64) :: arc_error, merit, trial_merit, alpha, tangent_norm
         real(real64) :: history_residual
         real(real64) :: lambda_new, nan
         logical :: success, corrected, accepted, endpoint_step, qr_success
+        logical :: stop_requested
         type(continuation_workspace), pointer :: work
         real(real64), pointer :: x0(:), z(:), tangent(:), predictor(:)
         real(real64), pointer :: candidate(:), corrector_base(:), residual(:)
@@ -385,10 +417,12 @@ contains
         real(real64), pointer :: rhs(:), delta(:)
 
         n = fcn%get_variable_count()
+        m = fcn%get_equation_count()
         neval = 0
         njac = 0
         niter = 0
         success = .false.
+        stop_requested = .false.
         fvec = ieee_value(0.0d0, ieee_quiet_nan)
         maxeval = this%get_max_fcn_evals()
         ftol = this%get_fcn_tolerance()
@@ -399,13 +433,14 @@ contains
         end if
 
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
-        if (n /= fcn%get_equation_count()) error stop NL_INVALID_INPUT_ERROR
+        if (n > m) error stop NL_UNDERDEFINED_PROBLEM_ERROR
         if (size(x) /= n) error stop 3
-        if (size(fvec) /= n) error stop 4
+        if (size(fvec) /= m) error stop 4
         if (.not.all(ieee_is_finite(x)) .or. maxeval <= 0) return
 
-        call this%ensure_workspace(n)
+        call this%ensure_workspace(m, n)
         work => this%m_workspace
+        work%rank_deficient = .false.
         x0 => work%x0
         z => work%z
         tangent => work%tangent
@@ -428,12 +463,11 @@ contains
         ! default homotopy, J_H is the identity at lambda=0.
         if (.not.get_derivatives(x, lambda, jac, lambda_jac)) go to 900
         augmented = 0.0d0
-        augmented(1:n,1:n) = jac
-        augmented(1:n,n+1) = lambda_jac
-        augmented(n+1,n+1) = 1.0d0
+        augmented(1:m,1:n) = jac
+        augmented(1:m,n+1) = lambda_jac
+        augmented(m+1,n+1) = 1.0d0
         rhs = 0.0d0
-        rhs(1:n) = -lambda_jac
-        rhs(n+1) = 1.0d0
+        rhs(m+1) = 1.0d0
         call this%solve_dgelsy(augmented, rhs, delta, qr_success)
         if (.not.qr_success) go to 900
         tangent_norm = norm2(delta)
@@ -472,11 +506,11 @@ contains
 
                 if (.not.get_derivatives(candidate(1:n), candidate(n+1), &
                     jac, lambda_jac)) exit
-                augmented(1:n,1:n) = jac
-                augmented(1:n,n+1) = lambda_jac
-                augmented(n+1,:) = tangent
-                rhs(1:n) = -residual
-                rhs(n+1) = -arc_error
+                augmented(1:m,1:n) = jac
+                augmented(1:m,n+1) = lambda_jac
+                augmented(m+1,:) = tangent
+                rhs(1:m) = -residual
+                rhs(m+1) = -arc_error
                 call this%solve_dgelsy(augmented, rhs, delta, qr_success)
                 if (.not.qr_success) exit
 
@@ -507,8 +541,15 @@ contains
                 if (present(ib)) then
                     call ib%log_iteration(history_residual, nan, nan)
                 end if
+                call this%report_iteration(niter, candidate(1:n), &
+                    trial_residual, stop_requested, args)
+                if (stop_requested) exit
                 if (.not.accepted) exit
             end do
+            if (stop_requested) then
+                x = z(1:n)
+                exit
+            end if
 
             lambda_new = candidate(n+1)
             if (corrected .and. (endpoint_step .or. lambda_new >= 1.0d0)) then
@@ -546,11 +587,11 @@ contains
                 ! previous direction, preventing arbitrary sign reversals.
                 if (.not.get_derivatives(x, lambda, jac, lambda_jac)) exit
                 augmented = 0.0d0
-                augmented(1:n,1:n) = jac
-                augmented(1:n,n+1) = lambda_jac
-                augmented(n+1,:) = tangent
+                augmented(1:m,1:n) = jac
+                augmented(1:m,n+1) = lambda_jac
+                augmented(m+1,:) = tangent
                 rhs = 0.0d0
-                rhs(n+1) = 1.0d0
+                rhs(m+1) = 1.0d0
                 call this%solve_dgelsy(augmented, rhs, delta, qr_success)
                 if (.not.qr_success) exit
                 tangent = delta
@@ -575,6 +616,8 @@ contains
             ib%converge_on_fcn = success
             ib%converge_on_chng = .false.
             ib%converge_on_zero_diff = .false.
+            ib%singular_jacobian = work%rank_deficient
+            ib%stopped_by_monitor = stop_requested
         end if
 
     contains
@@ -626,6 +669,8 @@ contains
             !! Homotopy residual.
         class(*), intent(in), optional :: args
             !! User arguments forwarded to F.
+        ! The default path is only defined for square systems
+        if (size(h) /= size(x)) error stop NL_INVALID_INPUT_ERROR
         call fcn%fcn(x, h, args)
         h = (1.0d0 - lambda) * (x - x0) + lambda * h
     end subroutine
