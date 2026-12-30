@@ -658,7 +658,7 @@ contains
                 temp = wa1(j)
                 jp1 = j + 1
                 if (n < jp1) cycle
-                wa1 = wa1 - r(1:n,j) * temp
+                wa1(jp1:n) = wa1(jp1:n) - r(jp1:n,j) * temp
             end do ! LINE 210
             temp = norm2(wa1)
             parc = ((fp / delta) / temp) / temp
