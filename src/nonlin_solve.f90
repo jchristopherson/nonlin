@@ -120,6 +120,15 @@ module nonlin_solve
     end type
     
 contains
+! ------------------------------------------------------------------------------
+    pure function is_rank_deficient(pivots) result(rst)
+        !! Tests the diagonal of a factorization for numerical singularity.
+        real(real64), intent(in), dimension(:) :: pivots
+        logical :: rst
+        rst = minval(abs(pivots)) <= real(size(pivots), real64) * &
+            epsilon(1.0d0) * maxval(abs(pivots))
+    end function
+
 ! ******************************************************************************
 ! LINE_SEARCH_SOLVER
 ! ------------------------------------------------------------------------------
@@ -284,7 +293,7 @@ contains
         real(real64), parameter :: factor = 1.0d2
 
         ! Local Variables
-        logical :: restart, xcnvrg, fcnvrg, gcnvrg, check
+        logical :: restart, xcnvrg, fcnvrg, gcnvrg, check, stop_requested
         integer :: i, neqn, nvar, flag, neval, iter, &
             maxeval, jcount, njac
         real(real64), allocatable, dimension(:) :: dx, df, fvold, &
@@ -377,6 +386,7 @@ contains
                     call fcn%jacobian(x, b, fvec, args = args)
                     njac = njac + 1
                     if (.not.all(ieee_is_finite(b)) .or. all(b == zero)) then
+                        if (present(ib)) ib%singular_jacobian = all(b == zero)
                         flag = 1
                         exit
                     end if
@@ -384,6 +394,8 @@ contains
                     ! Compute the QR factorization, and form Q & R
                     call qr_factor(b, q = q, r = r)
 
+                    if (present(ib)) ib%singular_jacobian = &
+                        is_rank_deficient([(r(i,i), i = 1, nvar)])
                     if (any([(r(i,i) == zero, i = 1, nvar)])) then
                         flag = 1
                         exit
@@ -490,6 +502,13 @@ contains
                 if (present(ib)) then
                     call ib%log_iteration(fnorm, xnorm, norm2(dx))
                 end if
+                if (this%get_require_residual_convergence()) check = fcnvrg
+                call this%report_iteration(iter, x, fvec, stop_requested, args)
+                if (stop_requested .and. .not.check) then
+                    if (present(ib)) ib%stopped_by_monitor = .true.
+                    flag = 1
+                    exit
+                end if
                 if (.not.check) then
                     ! The solution did not converge, figure out why
                     if (gcnvrg) then
@@ -510,7 +529,9 @@ contains
                         ! continue the iteration process without recomputing
                         ! the Jacobian - unless the user dictates a
                         ! recaclulation.
-                        if (jcount >= this%m_jDelta) then
+                        if (jcount >= this%m_jDelta .or. xcnvrg) then
+                            ! A stalled step is only seen here when residual
+                            ! convergence is required
                             restart = .true.
                         else
                             restart = .false.
@@ -610,7 +631,7 @@ contains
         real(real64), parameter :: factor = 1.0d2
 
         ! Local Variables
-        logical :: check, xcnvrg, fcnvrg, gcnvrg
+        logical :: check, xcnvrg, fcnvrg, gcnvrg, stop_requested
         integer :: i, neqn, nvar, flag, neval, iter, maxeval, njac
         integer, allocatable, dimension(:) :: ipvt
         real(real64), allocatable, dimension(:) :: dir, grad, xold
@@ -692,6 +713,7 @@ contains
                 call fcn%jacobian(x, jac, fvec, args = args)
                 njac = njac + 1
                 if (.not.all(ieee_is_finite(jac)) .or. all(jac == zero)) then
+                    if (present(ib)) ib%singular_jacobian = all(jac == zero)
                     flag = 1
                     exit
                 end if
@@ -704,9 +726,15 @@ contains
                 ! Compute the LU factorization of the Jacobian
                 call lu_factor(jac, ipvt = ipvt, lu = lu)
                 if (.not.all(ieee_is_finite(lu)) .or. any(ipvt < 1) .or. any(ipvt > nvar)) then
+                    ! An exactly singular matrix is flagged by zeroed pivots
+                    if (present(ib)) ib%singular_jacobian = all(ipvt == 0)
                     flag = 1
                     exit
                 end if
+
+                ! Report numerical rank deficiency; the step can still be taken
+                if (present(ib)) ib%singular_jacobian = &
+                    is_rank_deficient([(lu(i,i), i = 1, nvar)])
 
                 ! Store previous iteration values
                 xold = x
@@ -750,8 +778,14 @@ contains
                 if (present(ib)) then
                     call ib%log_iteration(fnorm, xnorm, norm2(grad))
                 end if
+                if (this%get_require_residual_convergence()) check = fcnvrg
+                call this%report_iteration(iter, x, fvec, stop_requested, args)
                 if (check) then
                     ! The solution has converged
+                    exit
+                else if (stop_requested) then
+                    if (present(ib)) ib%stopped_by_monitor = .true.
+                    flag = 1
                     exit
                 else if (gcnvrg) then
                     ! The solution appears to have settled at a point where

@@ -8,6 +8,7 @@ set(nonlin_test_sources
     nonlin_test_simple.f90
     nonlin_test_iteration.f90
     nonlin_test_continuation.f90
+    nonlin_test_monitor.f90
     powell_badly_scaled.f90
 )
 

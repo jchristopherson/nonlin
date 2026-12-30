@@ -185,6 +185,15 @@ call solver%solve(objective, x, value)
 
 The simple wrappers cover scalar root-finding (`solve_brent`, `solve_newton_1var`), square nonlinear systems (`solve_newton`, `solve_quasi_newton`), and unconstrained scalar-objective minimization (`solve_nelder_mead`, `solve_bfgs`).  Use solver objects for least-squares problems or whenever you need more control or reporting.
 
+## Monitoring and Convergence Control
+The following apply to the equation solvers (`equation_solver` and its extensions).
+
+- `set_iteration_monitor` attaches a routine of the `iteration_monitor` interface that observes each iteration and may request a stop.  The routine receives the optional `args` passed to `solve`.
+- `set_require_residual_convergence(.true.)` accepts only convergence on the residual.  A small step or a stationary point of the residual norm is reported as a failure.
+- `iteration_behavior%stopped_by_monitor` reports a stop request, and `iteration_behavior%singular_jacobian` reports a rank deficient Jacobian from the Newton, quasi-Newton, Levenberg-Marquardt, and continuation solvers.  Supply an analytic Jacobian for reliable detection.
+
+`continuation_solver` also accepts systems with more equations than unknowns when its `homotopy`, `homotopy_jacobian`, and `homotopy_lambda_derivative` procedures are overridden.
+
 ## Sparse Newton Solver
 
 `sparse_newton_solver` solves nonempty square systems `F(x) = 0` using an assembled CSR Jacobian. Import it from `nonlin_sparse_solve` or `nonlin`. Register the residual and a `sparsejacobianfcn` callback on a `vecfcn_helper`. Calling `set_sparse_jacobian` with an associated procedure pointer enables sparse mode. Dense AD and finite-difference Jacobians are not converted to CSR for this solver.

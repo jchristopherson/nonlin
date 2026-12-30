@@ -36,6 +36,25 @@ module nonlin_multi_eqn_mult_var
     public :: vecfcn_helper
     public :: equation_solver
     public :: nonlin_solver
+    public :: iteration_monitor
+
+    interface
+        subroutine iteration_monitor(iter, x, fvec, stop, args)
+            !! Describes a routine that observes the progress of a solver.
+            import :: real64
+            integer, intent(in) :: iter
+                !! The number of iterations performed.
+            real(real64), intent(in), dimension(:) :: x
+                !! The current solution estimate.
+            real(real64), intent(in), dimension(:) :: fvec
+                !! The residual at the current estimate.
+            logical, intent(inout) :: stop
+                !! Set to true to abandon the solve.  A solve stopped in this
+                !! manner is reported as a failure.
+            class(*), intent(in), optional :: args
+                !! The optional argument passed to the solver.
+        end subroutine
+    end interface
 
     interface
         subroutine vecfcn(x, f, args)
@@ -171,7 +190,16 @@ module nonlin_multi_eqn_mult_var
             !! The convergence criteria for the slope of the gradient vector.
         logical, private :: m_printStatus = .false.
             !! Set to true to print iteration status; else, false.
+        logical, private :: m_requireFcn = .false.
+            !! Set to true to accept only convergence on the residual.
+        procedure(iteration_monitor), private, pointer, nopass :: &
+            m_monitor => null()
+            !! An optional observer of the iteration process.
     contains
+        procedure, public :: get_require_residual_convergence => es_get_require
+        procedure, public :: set_require_residual_convergence => es_set_require
+        procedure, public :: set_iteration_monitor => es_set_monitor
+        procedure, public :: report_iteration => es_report_iteration
         procedure, public :: get_max_fcn_evals => es_get_max_eval
         procedure, public :: set_max_fcn_evals => es_set_max_eval
         procedure, public :: get_fcn_tolerance => es_get_fcn_tol
@@ -721,6 +749,61 @@ contains
 
 ! ******************************************************************************
 ! EQUATION_SOLVER
+! ------------------------------------------------------------------------------
+    pure function es_get_require(this) result(x)
+        !! Gets a value determining if convergence must be on the residual.
+        class(equation_solver), intent(in) :: this
+            !! The equation_solver object.
+        logical :: x
+            !! True if only residual convergence is considered a success.
+        x = this%m_requireFcn
+    end function
+
+! --------------------
+    subroutine es_set_require(this, x)
+        !! Sets a value determining if convergence must be on the residual.
+        !! Many solvers also report success when the change in the solution
+        !! becomes small, even if the residual has not satisfied its
+        !! tolerance.  When this option is set, such a stall is an error.
+        class(equation_solver), intent(inout) :: this
+            !! The equation_solver object.
+        logical, intent(in) :: x
+            !! True if only residual convergence is considered a success.
+        this%m_requireFcn = x
+    end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine es_set_monitor(this, monitor)
+        !! Attaches, or with no argument removes, an iteration monitor.
+        class(equation_solver), intent(inout) :: this
+            !! The equation_solver object.
+        procedure(iteration_monitor), intent(in), pointer, optional :: monitor
+            !! The routine to call once per iteration.
+        this%m_monitor => null()
+        if (present(monitor)) this%m_monitor => monitor
+    end subroutine
+
+! --------------------
+    subroutine es_report_iteration(this, iter, x, fvec, stop, args)
+        !! Calls the iteration monitor, if one is attached.  Intended for use
+        !! by solver implementations.
+        class(equation_solver), intent(in) :: this
+            !! The equation_solver object.
+        integer, intent(in) :: iter
+            !! The number of iterations performed.
+        real(real64), intent(in), dimension(:) :: x
+            !! The current solution estimate.
+        real(real64), intent(in), dimension(:) :: fvec
+            !! The residual at the current estimate.
+        logical, intent(out) :: stop
+            !! True if the monitor requested a stop.
+        class(*), intent(in), optional :: args
+            !! The optional argument passed to the solver.
+        stop = .false.
+        if (associated(this%m_monitor)) &
+            call this%m_monitor(iter, x, fvec, stop, args)
+    end subroutine
+
 ! ------------------------------------------------------------------------------
     pure function es_get_max_eval(this) result(n)
         !! Gets the maximum number of function evaluations allowed during

@@ -32,6 +32,7 @@ program main
     use nonlin_test_simple
     use nonlin_test_iteration
     use nonlin_test_continuation
+    use nonlin_test_monitor
 
     ! Local Variables
     logical :: rst, overall
@@ -311,6 +312,18 @@ program main
     if (.not.rst) overall = .false.
 
     rst = test_continuation_rank_deficient_qr()
+    if (.not.rst) overall = .false.
+
+    rst = test_iteration_monitor()
+    if (.not.rst) overall = .false.
+
+    rst = test_require_residual_convergence()
+    if (.not.rst) overall = .false.
+
+    rst = test_singular_jacobian_report()
+    if (.not.rst) overall = .false.
+
+    rst = test_continuation_rectangular()
     if (.not.rst) overall = .false.
 
     ! End

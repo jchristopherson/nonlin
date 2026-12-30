@@ -63,6 +63,11 @@ module nonlin_types
             !! True if the solution appears to have settled on a stationary
             !! point such that the gradient of the function is zero-valued; 
             !! else, false.
+        logical :: singular_jacobian
+            !! True if the solver found the Jacobian to be rank deficient.  A
+            !! finite-difference Jacobian may be too inexact to reveal this.
+        logical :: stopped_by_monitor
+            !! True if an iteration monitor requested that the solve stop.
         type(convergence_history), private :: m_history
             !! Convergence history.
         integer, private :: m_history_count = 0
@@ -108,6 +113,8 @@ contains
         this%converge_on_chng = .false.
         this%converge_on_fcn = .false.
         this%converge_on_zero_diff = .false.
+        this%singular_jacobian = .false.
+        this%stopped_by_monitor = .false.
         this%fcn_count = 0
         this%gradient_count = 0
         this%iter_count = 0
