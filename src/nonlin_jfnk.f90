@@ -331,7 +331,7 @@ contains
         real(real64) :: forcing, previous_norm, current_norm, ratio, merit, &
             old_merit, slope, xnorm, fnorm, nan, ftol, xtol
         integer :: n, iter, flag, lsmax
-        logical :: check, xcnvrg, fcnvrg, cg
+        logical :: check, xcnvrg, fcnvrg, cg, stop_requested
 
         n = fcn%get_variable_count()
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
@@ -470,8 +470,14 @@ contains
                     fcnvrg = .true.
                 end if
                 if (present(ib)) call ib%log_iteration(fnorm, xnorm, nan)
+                call this%report_iteration(iter, x, fvec, stop_requested, args)
                 if (check) then
                     if (.not.fcnvrg) flag = NL_CONVERGENCE_ERROR
+                    exit
+                end if
+                if (stop_requested) then
+                    if (present(ib)) ib%stopped_by_monitor = .true.
+                    flag = NL_CONVERGENCE_ERROR
                     exit
                 end if
                 if (this%get_print_status()) then
