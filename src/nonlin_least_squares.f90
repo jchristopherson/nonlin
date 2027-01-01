@@ -649,7 +649,7 @@ contains
             wa1 = temp * diag
             call lmsolve(r(1:n,1:n), ipvt, wa1, qtb, x, sdiag, wa2)
             wa2(1:n) = diag * x
-            dxnorm = norm2(wa2)
+            dxnorm = norm2(wa2(1:n))
             temp = fp
             fp = dxnorm - delta
 
