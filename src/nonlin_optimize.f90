@@ -36,8 +36,8 @@ module nonlin_optimize
     use nonlin_multi_var
     use nonlin_types
     use lapack
-    use linalg, only : rank1_update, tri_mtx_mult, cholesky_rank1_update, &
-        cholesky_rank1_downdate, solve_cholesky, cholesky_factor
+    use linalg, only : rank1_update, cholesky_rank1_update, &
+        cholesky_rank1_downdate, solve_cholesky
     use linalg_errors, only : LA_MATRIX_FORMAT_ERROR
     implicit none
     private
@@ -97,8 +97,11 @@ module nonlin_optimize
         !! $$ B_{k+1} = B_k + \frac{y_k y_k^T}{y_k^T s_k} - \frac{B_k s_k s_k^T B_k}{s_k^T B_k s_k} $$
         !! with \(s_k = x_{k+1}-x_k\) and \(y_k = \nabla f(x_{k+1})-\nabla f(x_k)\). 
         !! Rank-update steps evaluate \(B s\) using triangular products
-        !! without forming \(B\); the initial and low-curvature paths retain
-        !! the explicit factorization.
+        !! without forming \(B\).  The first step establishes the scaled
+        !! identity \(B = (y^T y / y^T s) I\), and any step for which
+        !! \(y^T s \le \sqrt{\epsilon} \lVert y \rVert \lVert s \rVert\)
+        !! leaves \(B\) unchanged, which keeps \(B\) positive definite
+        !! independently of the scaling of the problem.
         !!
         !! See Also:
         !!
@@ -610,14 +613,13 @@ contains
         real(real64), parameter :: one = 1.0d0
         real(real64), parameter :: negone = -1.0d0
         real(real64), parameter :: factor = 1.0d2
-        real(real64), parameter :: small = 1.0d-10
 
         ! Local Variables
-        logical :: xcnvrg, gcnvrg
+        logical :: xcnvrg, gcnvrg, curvature
         integer :: i, n, maxeval, neval, ngrad, flag, iter
         real(real64) :: xtol, gtol, fp, stpmax, fret, xtest, gtest, temp, ydx
         real(real64), allocatable, dimension(:) :: g, dx, u, v, y, gold, xnew, bdx
-        real(real64), allocatable, dimension(:,:) :: b, r
+        real(real64), allocatable, dimension(:,:) :: r
         type(iteration_behavior) :: lib
         class(line_search), allocatable :: ls
 
@@ -654,9 +656,9 @@ contains
             bdx(n), &
             gold(n), &
             xnew(n), &
-            b(n,n), &
             r(n,n) &
         )
+        call dlaset('A', n, n, zero, one, r, n)
 
         ! Process
         fp = fcn%fcn(x, args)
@@ -740,14 +742,18 @@ contains
                 y = g - gold
                 ydx = dot_product(y, dx)
 
-                ! Establish an initial approximation to the Hessian matrix
-                if (iter == 1) then
+                ! The curvature condition is tested relative to the sizes of
+                ! y and dx so that it does not depend upon the scaling of the
+                ! objective function or variables.
+                curvature = ydx > sqrt(epsilon(ydx)) * norm2(y) * norm2(dx)
+
+                ! On the first iteration only establish the initial Hessian
+                ! approximation; thereafter apply rank updates.  Steps lacking
+                ! positive curvature leave the approximation unchanged.
+                if (curvature .and. iter == 1) then
                     temp = sqrt(dot_product(y, y) / ydx)
                     call dlaset('A', n, n, zero, temp, r, n)
-                end if
-
-                ! Perform the actual update
-                if (ydx > small .and. iter > 1) then
+                else if (curvature) then
                     ! Compute B * dX = R**T * (R * dX) without forming B.
                     bdx = dx
                     call dtrmv('U', 'N', 'N', n, r, n, bdx, 1)
@@ -758,10 +764,6 @@ contains
                     v = bdx / sqrt(dot_product(dx, bdx))
                     call cholesky_rank1_update(r, u)
                     call cholesky_rank1_downdate(r, v)
-                else
-                    ! Compute the factorization
-                    call tri_mtx_mult(.true., one, r, zero, b)
-                    r = cholesky_factor(b, .true.)
                 end if
 
                 ! Compute the solution to: B * dx = -g = (R**T * R) * dx

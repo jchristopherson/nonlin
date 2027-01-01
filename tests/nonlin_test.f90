@@ -176,6 +176,15 @@ program main
     rst = test_bfgs_ad()
     if (.not.rst) overall = .false.
 
+    rst = test_bfgs_small_scale()
+    if (.not.rst) overall = .false.
+
+    rst = test_bfgs_negative_curvature()
+    if (.not.rst) overall = .false.
+
+    rst = test_bfgs_restricted_domain()
+    if (.not.rst) overall = .false.
+
     rst = test_newton_3()
     if (.not.rst) overall = .false.
 

@@ -24,7 +24,8 @@
 
 module nonlin_test_optimize
     use iso_fortran_env
-    use ieee_arithmetic, only : ieee_is_finite
+    use ieee_arithmetic, only : ieee_is_finite, ieee_value, &
+        ieee_positive_inf, ieee_quiet_nan
     use nonlin
     use autodiff, only : dual, scalar_function, operator(+), operator(-), &
         operator(*), operator(**)
@@ -41,6 +42,9 @@ module nonlin_test_optimize
     public :: test_bfgs_trajectory
     public :: test_nelder_mead_ad
     public :: test_bfgs_ad
+    public :: test_bfgs_small_scale
+    public :: test_bfgs_negative_curvature
+    public :: test_bfgs_restricted_domain
 
     integer :: bfgs_trace_count = 0
     real(real64) :: bfgs_trace(2,5)
@@ -160,6 +164,56 @@ contains
         if (bfgs_trace_count <= size(bfgs_trace, 2)) &
             bfgs_trace(:,bfgs_trace_count) = x
     end subroutine
+
+! ------------------------------------------------------------------------------
+    function tiny_rosenbrock(x, args) result(f)
+        !! The Rosenbrock function scaled to a very small magnitude.
+        real(real64), intent(in), dimension(:) :: x
+            !! Optimization variables.
+        class(*), intent(in), optional :: args
+            !! Not used.
+        real(real64) :: f
+            !! Objective value.
+
+        f = 1.0d-12 * rosenbrock(x)
+    end function
+
+! ------------------------------------------------------------------------------
+    function double_well(x, args) result(f)
+        !! A nonconvex objective with minima at x = 1 and x = -1, and negative
+        !! curvature about the origin.
+        real(real64), intent(in), dimension(:) :: x
+            !! Optimization variables.
+        class(*), intent(in), optional :: args
+            !! Not used.
+        real(real64) :: f
+            !! Objective value.
+
+        f = sum((x**2 - 1.0d0)**2)
+    end function
+
+! ------------------------------------------------------------------------------
+    function log_barrier(x, args) result(f)
+        !! An objective with a minimum at x = 1 that is only defined for
+        !! positive x.
+        real(real64), intent(in), dimension(:) :: x
+            !! Optimization variables.
+        class(*), intent(in), optional :: args
+            !! The real-valued result to return outside of the domain.
+        real(real64) :: f
+            !! Objective value.
+
+        if (all(x > 0.0d0)) then
+            f = 1.0d2 * sum(x - log(x))
+        else
+            select type (args)
+            type is (real(real64))
+                f = args
+            class default
+                error stop "Missing out-of-domain value"
+            end select
+        end if
+    end function
 
 ! ******************************************************************************
 ! NELDER-MEAD METHOD
@@ -611,6 +665,71 @@ contains
 100     format(A)
 101     format(A, F8.5, A, F8.5, A)
 102     format(A, E12.4)
+    end function
+
+! ------------------------------------------------------------------------------
+    function test_bfgs_small_scale() result(check)
+        !! Checks that the Hessian approximation is updated for objectives
+        !! with very small magnitudes.
+        type(bfgs) :: solver
+        type(fcnnvar_helper) :: obj
+        type(iteration_behavior) :: ib
+        procedure(fcnnvar), pointer :: fcn
+        real(real64) :: x(2), f
+        logical :: check
+
+        fcn => tiny_rosenbrock
+        call obj%set_fcn(fcn, 2)
+        call solver%set_tolerance(1.0d-24)
+        call solver%set_max_fcn_evals(2000)
+        x = [-1.2d0, 1.0d0]
+        call solver%solve(obj, x, f, ib)
+        check = maxval(abs(x - 1.0d0)) < 1.0d-4
+        if (.not.check) print *, "BFGS small scale test failed: ", x
+    end function
+
+! ------------------------------------------------------------------------------
+    function test_bfgs_negative_curvature() result(check)
+        !! Checks that a first step with negative curvature does not corrupt
+        !! the Hessian approximation and falsely report convergence.
+        type(bfgs) :: solver
+        type(fcnnvar_helper) :: obj
+        procedure(fcnnvar), pointer :: fcn
+        real(real64) :: x(2), f
+        logical :: check
+
+        fcn => double_well
+        call obj%set_fcn(fcn, 2)
+        x = [1.0d-2, 2.0d-2]
+        call solver%solve(obj, x, f)
+        check = maxval(abs(x - 1.0d0)) < 1.0d-5
+        if (.not.check) print *, "BFGS negative curvature test failed: ", x
+    end function
+
+! ------------------------------------------------------------------------------
+    function test_bfgs_restricted_domain() result(check)
+        !! Checks that line search trials outside of the domain of the
+        !! objective, returning either Inf or NaN, are rejected.
+        type(bfgs) :: solver
+        type(fcnnvar_helper) :: obj
+        procedure(fcnnvar), pointer :: fcn
+        real(real64) :: x(2), f, outside(2)
+        integer :: i
+        logical :: check
+
+        outside(1) = ieee_value(0.0d0, ieee_positive_inf)
+        outside(2) = ieee_value(0.0d0, ieee_quiet_nan)
+        fcn => log_barrier
+        call obj%set_fcn(fcn, 2)
+        check = .true.
+        do i = 1, size(outside)
+            x = [3.0d0, 5.0d0]
+            call solver%solve(obj, x, f, args = outside(i))
+            if (.not.(maxval(abs(x - 1.0d0)) < 1.0d-5)) then
+                check = .false.
+                print *, "BFGS restricted domain test failed:", i, x
+            end if
+        end do
     end function
 
 ! ------------------------------------------------------------------------------
