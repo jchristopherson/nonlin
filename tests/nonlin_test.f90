@@ -216,6 +216,9 @@ program main
     rst = test_least_squares_4()
     if (.not.rst) overall = .false.
 
+    rst = test_least_squares_damped_step()
+    if (.not.rst) overall = .false.
+
     rst = test_brent_2()
     if (.not.rst) overall = .false.
 

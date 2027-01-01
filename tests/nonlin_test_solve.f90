@@ -42,6 +42,7 @@ module nonlin_test_solve
     public :: test_least_squares_2
     public :: test_least_squares_3
     public :: test_least_squares_4
+    public :: test_least_squares_damped_step
     public :: test_least_squares_qr
     public :: test_least_squares_empty
     public :: test_brent_1
@@ -1287,6 +1288,49 @@ contains
         ! Print out the coefficients
         !print *, x
     end subroutine
+
+! ------------------------------------------------------------------------------
+    subroutine damped_cosine_fcn(x, f, args)
+        !! Residuals of x1 * exp(-x2 * t) * cos(x3 * t) against data generated
+        !! with x = [3, 2, 10].
+        real(real64), intent(in), dimension(:) :: x
+        real(real64), intent(out), dimension(:) :: f
+        class(*), intent(in), optional :: args
+
+        integer :: i
+        real(real64) :: t
+
+        do i = 1, size(f)
+            t = 2.0d0 * real(i - 1, real64) / real(size(f) - 1, real64)
+            f(i) = x(1) * exp(-x(2) * t) * cos(x(3) * t) - &
+                3.0d0 * exp(-2.0d0 * t) * cos(1.0d1 * t)
+        end do
+    end subroutine
+
+! --------------------
+    function test_least_squares_damped_step() result(check)
+        !! Requires damped steps with many more equations than unknowns.  The
+        !! step length must exclude the trailing residual entries of the
+        !! workspace, otherwise the step collapses and the solver stalls.
+        logical :: check
+
+        type(vecfcn_helper) :: obj
+        procedure(vecfcn), pointer :: fcn
+        type(least_squares_solver) :: solver
+        type(iteration_behavior) :: ib
+        real(real64) :: x(3), f(200)
+
+        fcn => damped_cosine_fcn
+        call obj%set_fcn(fcn, 200, 3)
+        call solver%set_max_fcn_evals(500)
+        x = [1.0d0, 5.0d-1, 7.0d0]
+        call solver%solve(obj, x, f, ib)
+        check = maxval(abs(x - [3.0d0, 2.0d0, 1.0d1])) < 1.0d-6
+        if (.not.check) then
+            print *, "Least Squares Solver Failed: Damped Step Test", x, &
+                ib%iter_count, ib%fcn_count
+        end if
+    end function
 
 ! ------------------------------------------------------------------------------
     function test_least_squares_4() result(check)
