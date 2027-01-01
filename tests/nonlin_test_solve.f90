@@ -1,6 +1,6 @@
 ! MIT License
 !
-! Copyright (c) 2017-2026 Jason Christopherson
+! Copyright (c) 2017-2027 Jason Christopherson
 !
 ! Permission is hereby granted, free of charge, to any person obtaining a copy
 ! of this software and associated documentation files (the "Software"), to deal
@@ -246,6 +246,8 @@ contains
         procedure(jacobianfcn), pointer :: jacobian_callback
         real(real64) :: x(2), f(2), step(2)
         real(real64) :: x1(1), f1(1)
+        type(iteration_behavior) :: ib
+        integer :: budget
         logical :: rst
 
         rst = .false.
@@ -275,6 +277,19 @@ contains
         call solver%set_lower_limits([-1.0d0])
         call solver%set_upper_limits([1.0d0])
         call solver%set_trust_region_radius(0.05d0)
+        do budget = 2, 3
+            call solver%set_max_fcn_evals(budget)
+            x1 = 0.0d0
+            constrained_trial_count = 0
+            call solver%solve(equations, x1, f1, ib)
+            if (constrained_trial_count /= budget .or. &
+                ib%fcn_count /= constrained_trial_count .or. &
+                .not.ieee_is_nan(f1(1))) then
+                print *, "Constrained backtracking exceeded its budget", budget, &
+                    constrained_trial_count, ib%fcn_count
+                return
+            end if
+        end do
         call solver%set_max_fcn_evals(13)
         x1 = 0.0d0
         constrained_trial_count = 0
@@ -325,6 +340,16 @@ contains
         dir = [4.95d0]
         grad = [-0.198d0]
 
+        call ls%set_max_fcn_evals(1)
+        newton_line_search_calls = 0
+        call ls%search(fcn, xold, grad, dir, x, fvec, fx = fx, &
+            ib = newton_ib)
+        if (newton_line_search_calls /= 1 .or. newton_ib%fcn_count /= 1 .or. &
+            .not.ieee_is_nan(fx) .or. any(x /= xold)) then
+            print *, "Vector line search exceeded its initial-value budget"
+            return
+        end if
+        call ls%set_max_fcn_evals(100)
         newton_line_search_calls = 0
         call ls%search(fcn, xold, grad, dir, xref, fref, fx = fxref, &
             ib = general_ib, args = 1.0d0)
@@ -1209,8 +1234,8 @@ contains
         fcn => fcn2
         call obj%set_fcn(fcn, 2, 2)
 
-        ! Increase the number of iterations allowed
-        call solver%set_max_fcn_evals(1000)
+        ! Include the two finite-difference evaluations per Jacobian.
+        call solver%set_max_fcn_evals(3000)
 
         ! Generate a set of initial conditions
         ic(1,:) = 0.5d0

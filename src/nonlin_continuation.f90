@@ -1,6 +1,6 @@
 ! MIT License
 !
-! Copyright (c) 2017-2026 Jason Christopherson
+! Copyright (c) 2017-2027 Jason Christopherson
 !
 ! Permission is hereby granted, free of charge, to any person obtaining a copy
 ! of this software and associated documentation files (the "Software"), to deal
@@ -230,12 +230,12 @@ contains
             !! An optional argument to allow the user to communicate with the
             !! routine.
 
-        integer :: m, n, neval, njac, niter, maxeval
+        integer :: m, n, neval, njac, niter, maxeval, fd_evals
         integer :: corrector_iteration, backtrack_iteration
         real(real64) :: lambda, target_lambda, step, alpha, residual_norm
         real(real64) :: trial_norm, ftol, nan, merit
         logical :: corrected, accepted, reached_end
-        logical :: qr_success, stop_requested
+        logical :: qr_success, stop_requested, budget_exhausted
         type(continuation_workspace), pointer :: work
         real(real64), pointer :: x0(:), xbase(:), trial_x(:), residual(:)
         real(real64), pointer :: trial_residual(:), jac(:,:), direction(:)
@@ -248,6 +248,7 @@ contains
         niter = 0
         reached_end = .false.
         stop_requested = .false.
+        budget_exhausted = .false.
         maxeval = this%get_max_fcn_evals()
         ftol = this%get_fcn_tolerance()
         nan = ieee_value(0.0_real64, ieee_quiet_nan)
@@ -301,7 +302,11 @@ contains
 
                 ! The default binding gets J_F from vecfcn_helper, which uses
                 ! AD whenever an AD-compatible function is registered.
+                call fcn%begin_evaluation_counting(maxeval - neval)
                 call this%homotopy_jacobian(fcn, x, x0, target_lambda, jac, args)
+                call fcn%end_evaluation_counting(fd_evals, budget_exhausted)
+                neval = neval + fd_evals
+                if (budget_exhausted) exit
                 njac = njac + 1
                 if (.not.all(ieee_is_finite(jac))) exit
 
@@ -353,6 +358,10 @@ contains
                 end if
             end do
 
+            if (budget_exhausted) then
+                x = xbase
+                exit
+            end if
             if (stop_requested) then
                 ! The stop is honoured unless this step completed the path
                 if (.not.(corrected .and. target_lambda >= 1.0d0)) exit
@@ -639,12 +648,23 @@ contains
             real(real64), intent(in) :: parameter
             real(real64), intent(out), dimension(:,:) :: point_jac
             real(real64), intent(out), dimension(:) :: lambda_jacobian
+            integer :: derivative_evals
+            logical :: exhausted
+
+            get_derivatives = .false.
+            call fcn%begin_evaluation_counting(maxeval - neval)
             call this%homotopy_jacobian(fcn, point, x0, parameter, point_jac, args)
+            call fcn%end_evaluation_counting(derivative_evals, exhausted)
+            neval = neval + derivative_evals
+            if (exhausted .or. .not.all(ieee_is_finite(point_jac))) return
+            call fcn%begin_evaluation_counting(maxeval - neval)
             call this%homotopy_lambda_derivative(fcn, point, x0, parameter, &
                 lambda_jacobian, args)
+            call fcn%end_evaluation_counting(derivative_evals, exhausted)
+            neval = neval + derivative_evals
+            if (exhausted) return
             njac = njac + 1
-            get_derivatives = all(ieee_is_finite(point_jac)) .and. &
-                all(ieee_is_finite(lambda_jacobian))
+            get_derivatives = all(ieee_is_finite(lambda_jacobian))
         end function
     end subroutine
 

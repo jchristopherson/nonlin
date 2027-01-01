@@ -1,6 +1,6 @@
 ! MIT License
 !
-! Copyright (c) 2017-2026 Jason Christopherson
+! Copyright (c) 2017-2027 Jason Christopherson
 !
 ! Permission is hereby granted, free of charge, to any person obtaining a copy
 ! of this software and associated documentation files (the "Software"), to deal
@@ -35,6 +35,8 @@ module nonlin_test_continuation
     public :: test_continuation_fd_fallback
     public :: test_continuation_pseudo_arclength_fold
     public :: test_continuation_rank_deficient_qr
+    public :: test_continuation_custom_fd_budget
+    integer :: real_calls = 0
 
     type, extends(continuation_solver) :: shifted_continuation_solver
         integer :: homotopy_calls = 0
@@ -74,6 +76,7 @@ contains
         real(real64), intent(out), dimension(:) :: f
         class(*), intent(in), optional :: args
         real(real64) :: root_squared
+        real_calls = real_calls + 1
         root_squared = 2.0d0
         if (present(args)) then
             select type (args)
@@ -238,6 +241,35 @@ contains
         check = abs(x(1) - sqrt(target)) < 1.0d-7
         check = check .and. abs(residual(1)) < 1.0d-8
         if (.not.check) print *, "Continuation finite-difference fallback failed:", x, residual
+    end function
+
+    function test_continuation_custom_fd_budget() result(check)
+        type(vecfcn_helper) :: equations
+        type(shifted_continuation_solver) :: solver
+        type(iteration_behavior) :: ib
+        procedure(vecfcn), pointer :: fcn
+        real(real64) :: x(1), residual(1)
+        integer :: budget, mode
+        logical :: check
+
+        check = .false.
+        fcn => real_quadratic
+        call equations%set_fcn(fcn, 1, 1)
+        do mode = 1, 2
+            call solver%set_use_pseudo_arclength(mode == 2)
+            do budget = 1, 10
+                call solver%set_max_fcn_evals(budget)
+                x = 1.0d0
+                real_calls = 0
+                call solver%solve(equations, x, residual, ib)
+                if (real_calls > budget .or. ib%fcn_count /= real_calls) then
+                    print *, "Custom continuation FD budget incorrect", &
+                        mode, budget, real_calls, ib%fcn_count
+                    return
+                end if
+            end do
+        end do
+        check = .true.
     end function
 
     function test_continuation_evaluation_limit() result(check)

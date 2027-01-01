@@ -43,6 +43,18 @@ add_test(
 )
 set_tests_properties(nonlin_test PROPERTIES TIMEOUT 30)
 add_test(
+    NAME nonlin_evaluation_budgets
+    WORKING_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
+    COMMAND $<TARGET_FILE:nonlin_test> evaluation_budgets
+)
+set_tests_properties(nonlin_evaluation_budgets PROPERTIES TIMEOUT 30)
+add_test(
+    NAME nonlin_fd_evaluation_budgets
+    WORKING_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
+    COMMAND $<TARGET_FILE:nonlin_test> fd_evaluation_budgets
+)
+set_tests_properties(nonlin_fd_evaluation_budgets PROPERTIES TIMEOUT 30)
+add_test(
     NAME nonlin_sparse_jacobian
     WORKING_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
     COMMAND $<TARGET_FILE:nonlin_test> sparse_jacobian

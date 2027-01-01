@@ -1,6 +1,6 @@
 ! MIT License
 !
-! Copyright (c) 2017-2026 Jason Christopherson
+! Copyright (c) 2017-2027 Jason Christopherson
 !
 ! Permission is hereby granted, free of charge, to any person obtaining a copy
 ! of this software and associated documentation files (the "Software"), to deal
@@ -41,6 +41,16 @@ program main
     ! Initialization
     overall = .true.
     call get_command_argument(1, test_name)
+    if (test_name == "evaluation_budgets") then
+        rst = test_evaluation_budgets()
+        if (.not.rst) stop -1
+        stop
+    end if
+    if (test_name == "fd_evaluation_budgets") then
+        rst = test_fd_evaluation_budgets()
+        if (.not.rst) stop -1
+        stop
+    end if
     if (test_name == "jacobian_threads") then
         rst = test_jacobian_threads()
         if (.not.rst) stop -1
@@ -83,6 +93,12 @@ program main
     end if
 
     ! Tests
+    rst = test_evaluation_budgets()
+    if (.not.rst) overall = .false.
+
+    rst = test_fd_evaluation_budgets()
+    if (.not.rst) overall = .false.
+
     rst = test_newton_line_search()
     if (.not.rst) overall = .false.
 
@@ -174,6 +190,15 @@ program main
     if (.not.rst) overall = .false.
 
     rst = test_bfgs_ad()
+    if (.not.rst) overall = .false.
+
+    rst = test_bfgs_small_scale()
+    if (.not.rst) overall = .false.
+
+    rst = test_bfgs_negative_curvature()
+    if (.not.rst) overall = .false.
+
+    rst = test_bfgs_restricted_domain()
     if (.not.rst) overall = .false.
 
     rst = test_newton_3()
@@ -303,6 +328,9 @@ program main
     if (.not.rst) overall = .false.
 
     rst = test_continuation_fd_fallback()
+    if (.not.rst) overall = .false.
+
+    rst = test_continuation_custom_fd_budget()
     if (.not.rst) overall = .false.
 
     rst = test_continuation_evaluation_limit()

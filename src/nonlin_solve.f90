@@ -1,6 +1,6 @@
 ! MIT License
 !
-! Copyright (c) 2017-2026 Jason Christopherson
+! Copyright (c) 2017-2027 Jason Christopherson
 !
 ! Permission is hereby granted, free of charge, to any person obtaining a copy
 ! of this software and associated documentation files (the "Software"), to deal
@@ -293,9 +293,10 @@ contains
         real(real64), parameter :: factor = 1.0d2
 
         ! Local Variables
-        logical :: restart, xcnvrg, fcnvrg, gcnvrg, check, stop_requested
+        logical :: restart, xcnvrg, fcnvrg, gcnvrg, check, stop_requested, &
+            budget_exhausted
         integer :: i, neqn, nvar, flag, neval, iter, &
-            maxeval, jcount, njac
+            maxeval, jcount, njac, lsmax, fd_evals
         real(real64), allocatable, dimension(:) :: dx, df, fvold, &
             xold, s
         real(real64), allocatable, dimension(:,:) :: q, r, b
@@ -325,11 +326,14 @@ contains
             if (.not.this%is_line_search_defined()) &
                 call this%set_default_line_search()
             call this%get_line_search(ls)
+            lsmax = ls%get_max_fcn_evals()
+            if (lsmax < 1) error stop NL_INVALID_INPUT_ERROR
         end if
 
         ! Input Check
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
         if (nvar /= neqn) error stop NL_INVALID_INPUT_ERROR
+        if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
         flag = 0
         if (size(x) /= nvar) then
             flag = 3
@@ -383,8 +387,19 @@ contains
                 ! Compute or update the Jacobian
                 if (restart) then
                     ! Compute the Jacobian
+                    call fcn%begin_evaluation_counting(maxeval - neval)
                     call fcn%jacobian(x, b, fvec, args = args)
+                    call fcn%end_evaluation_counting(fd_evals, budget_exhausted)
+                    neval = neval + fd_evals
+                    if (budget_exhausted) then
+                        flag = 1
+                        exit
+                    end if
                     njac = njac + 1
+                    if (neval >= maxeval) then
+                        flag = 1
+                        exit
+                    end if
                     if (.not.all(ieee_is_finite(b)) .or. all(b == zero)) then
                         if (present(ib)) ib%singular_jacobian = all(b == zero)
                         flag = 1
@@ -465,6 +480,7 @@ contains
                 if (this%get_use_line_search()) then
                     ! Apply the line search
                     call limit_search_vector(df(1:nvar), stpmax)
+                    call ls%set_max_fcn_evals(min(lsmax, maxeval - neval))
                     call ls%search(fcn, xold, dx, df(1:nvar), x, fvec, fold, &
                         f, lib, args = args)
                     neval = neval + lib%fcn_count
@@ -631,8 +647,8 @@ contains
         real(real64), parameter :: factor = 1.0d2
 
         ! Local Variables
-        logical :: check, xcnvrg, fcnvrg, gcnvrg, stop_requested
-        integer :: i, neqn, nvar, flag, neval, iter, maxeval, njac
+        logical :: check, xcnvrg, fcnvrg, gcnvrg, stop_requested, budget_exhausted
+        integer :: i, neqn, nvar, flag, neval, iter, maxeval, njac, lsmax, fd_evals
         integer, allocatable, dimension(:) :: ipvt
         real(real64), allocatable, dimension(:) :: dir, grad, xold
         real(real64), allocatable, dimension(:,:) :: jac, lu
@@ -660,11 +676,14 @@ contains
             if (.not.this%is_line_search_defined()) &
                 call this%set_default_line_search()
             call this%get_line_search(ls)
+            lsmax = ls%get_max_fcn_evals()
+            if (lsmax < 1) error stop NL_INVALID_INPUT_ERROR
         end if
 
         ! Input Checking
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
         if (nvar /= neqn) error stop NL_INVALID_INPUT_ERROR
+        if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
         flag = 0
         if (size(x) /= nvar) then
             flag = 3
@@ -706,12 +725,27 @@ contains
 
             ! Main Iteration Loop
             do
+                if (neval >= maxeval) then
+                    flag = 1
+                    exit
+                end if
                 ! Increment the iteration counter
                 iter = iter + 1
 
                 ! Compute the Jacobian
+                call fcn%begin_evaluation_counting(maxeval - neval)
                 call fcn%jacobian(x, jac, fvec, args = args)
+                call fcn%end_evaluation_counting(fd_evals, budget_exhausted)
+                neval = neval + fd_evals
+                if (budget_exhausted) then
+                    flag = 1
+                    exit
+                end if
                 njac = njac + 1
+                if (neval >= maxeval) then
+                    flag = 1
+                    exit
+                end if
                 if (.not.all(ieee_is_finite(jac)) .or. all(jac == zero)) then
                     if (present(ib)) ib%singular_jacobian = all(jac == zero)
                     flag = 1
@@ -751,6 +785,7 @@ contains
                 if (this%get_use_line_search()) then
                     ! Apply the line search
                     call limit_search_vector(dir, stpmax)
+                    call ls%set_max_fcn_evals(min(lsmax, maxeval - neval))
                     call ls%search(fcn, xold, grad, dir, x, fvec, &
                         fold, f, lib, args = args)
                     neval = neval + lib%fcn_count
@@ -899,10 +934,22 @@ contains
         ! Input Check
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
         if (abs(a - b) < eps) error stop NL_INVALID_INPUT_ERROR
+        if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
 
         ! Process
         flag = 0
         fa = fcn%fcn(a, args)
+        neval = 1
+        fb = fa
+        x = a
+        if (abs(fa) < ftol) then
+            fcnvrg = .true.
+            go to 900
+        end if
+        if (neval >= maxeval) then
+            flag = 1
+            go to 900
+        end if
         fb = fcn%fcn(b, args)
         neval = 2
         fc = fb
@@ -941,6 +988,10 @@ contains
             if (abs(xm) <= tol1) then
                 x = b
                 xcnvrg = .true.
+                exit
+            end if
+            if (neval >= maxeval) then
+                flag = 1
                 exit
             end if
 
@@ -1000,13 +1051,9 @@ contains
                 call print_status(iter, neval, 0, xm, fb)
             end if
 
-            ! Ensure we haven't made too many function evaluations
-            if (neval >= maxeval) then
-                flag = 1
-                exit
-            end if
         end do
 
+    900 continue
         ! Report out iteration statistics and other optional outputs
         if (present(f)) f = fb
         if (present(ib)) then
@@ -1060,9 +1107,9 @@ contains
 
         ! Local Variables
         logical :: fcnvrg, xcnvrg, dcnvrg
-        integer :: neval, ndiff, maxeval, flag, iter
+        integer :: neval, ndiff, maxeval, flag, iter, diff_cost
         real(real64) :: ftol, xtol, dtol, xh, xl, fh, fl, x1, x2, eps, dxold, &
-            dx, df, temp, ff
+            dx, df, temp, ff, evaluated_x
 
         ! Initialization
         fcnvrg = .false.
@@ -1075,6 +1122,8 @@ contains
         xtol = this%get_var_tolerance()
         dtol = this%get_diff_tolerance()
         maxeval = this%get_max_fcn_evals()
+        diff_cost = 0
+        if (.not.fcn%is_derivative_defined()) diff_cost = 1
         if (present(f)) f = zero
         if (present(ib)) then
             call ib%initialize(maxeval)
@@ -1086,29 +1135,35 @@ contains
         ! Input Check
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
         if (abs(x1 - x2) < eps) error stop NL_INVALID_INPUT_ERROR
+        if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
 
         ! See if the root is one of the end points
         flag = 0
         fl = fcn%fcn(x1, args)
+        neval = 1
+        x = x1
+        evaluated_x = x
+        ff = fl
+        if (abs(fl) < ftol) then
+            fcnvrg = .true.
+            go to 900
+        end if
+        if (neval >= maxeval) then
+            flag = 1
+            go to 900
+        end if
         fh = fcn%fcn(x2, args)
         neval = 2
-        if (abs(fl) < ftol) then
-            x = x1
-            if (present(f)) f = fl
-            if (present(ib)) then
-                ib%converge_on_fcn = .true.
-                ib%fcn_count = 2
-            end if
-            return
-        end if
+        x = x2
+        evaluated_x = x
+        ff = fh
         if (abs(fh) < ftol) then
-            x = x2
-            if (present(f)) f = fh
-            if (present(ib)) then
-                ib%converge_on_fcn = .true.
-                ib%fcn_count = 2
-            end if
-            return
+            fcnvrg = .true.
+            go to 900
+        end if
+        if (neval >= maxeval) then
+            flag = 1
+            go to 900
         end if
 
         ! Process
@@ -1123,10 +1178,24 @@ contains
         dxold = abs(x2 - x1)
         dx = dxold
         ff = fcn%fcn(x, args)
-        df = fcn%diff(x, f = ff, args = args)
+        evaluated_x = x
         neval = neval + 1
+        if (abs(ff) < ftol) then
+            fcnvrg = .true.
+            go to 900
+        end if
+        if (diff_cost > maxeval - neval) then
+            flag = 1
+            go to 900
+        end if
+        df = fcn%diff(x, f = ff, args = args)
+        neval = neval + diff_cost
         ndiff = ndiff + 1
         do
+            if (neval >= maxeval) then
+                flag = 1
+                exit
+            end if
             ! Increment the iteration counter
             iter = iter + 1
 
@@ -1159,17 +1228,24 @@ contains
 
             ! Update function values
             ff = fcn%fcn(x, args)
-            df = fcn%diff(x, f = ff, args = args)
+            evaluated_x = x
             neval = neval + 1
+            if (abs(ff) < ftol) then
+                fcnvrg = .true.
+                if (present(ib)) call ib%log_iteration(abs(ff), abs(dx), abs(df))
+                exit
+            end if
+            if (diff_cost > maxeval - neval) then
+                flag = 1
+                exit
+            end if
+            df = fcn%diff(x, f = ff, args = args)
+            neval = neval + diff_cost
             ndiff = ndiff + 1
 
             ! Check for convergence
             if (present(ib)) then
                 call ib%log_iteration(abs(ff), abs(dx), abs(df))
-            end if
-            if (abs(ff) < ftol) then
-                fcnvrg = .true.
-                exit
             end if
             if (abs(dx) < xtol) then
                 xcnvrg = .true.
@@ -1199,12 +1275,18 @@ contains
             end if
         end do
 
-        ! Ensure the function value is current with the estimate of the root
-        if (present(f)) then
-            f = fcn%fcn(x, args)
-            neval = neval + 1
+        ! A small-step exit can leave the residual at the preceding point.
+        if (x /= evaluated_x) then
+            if (present(f) .and. neval < maxeval) then
+                ff = fcn%fcn(x, args)
+                neval = neval + 1
+            else if (neval >= maxeval) then
+                x = evaluated_x
+            end if
         end if
 
+    900 continue
+        if (present(f)) f = ff
         ! Report out iteration statistics and other optional outputs
         if (present(ib)) then
             ib%iter_count = iter

@@ -1,6 +1,6 @@
 ! MIT License
 !
-! Copyright (c) 2017-2026 Jason Christopherson
+! Copyright (c) 2017-2027 Jason Christopherson
 !
 ! Permission is hereby granted, free of charge, to any person obtaining a copy
 ! of this software and associated documentation files (the "Software"), to deal
@@ -368,6 +368,7 @@ contains
 
         ! Input Checking
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
+        if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
         flag = 0
         if (size(xold) /= n) then
             flag = 3
@@ -417,6 +418,12 @@ contains
                 call fcn%fcn(x, fvec, args)
                 neval = neval + 1
             end if
+            if (present(fx)) fx = ieee_value(fx, ieee_quiet_nan)
+            if (present(ib)) ib%fcn_count = neval
+            return
+        end if
+        if (neval >= maxeval) then
+            x = xold
             if (present(fx)) fx = ieee_value(fx, ieee_quiet_nan)
             if (present(ib)) ib%fcn_count = neval
             return
@@ -510,7 +517,11 @@ contains
             ib, args)
         !! Utilizes an inexact, backtracking line search to find a point as far 
         !! along the specified direction vector that is usable for unconstrained
-        !! minimization problems.
+        !! minimization problems.  Trial points where the function is not
+        !! finite are rejected, and the step is shortened, allowing objective
+        !! functions to return Inf or NaN outside of their domain.  A direction
+        !! without a negative slope, including a NaN slope, yields x = xold and
+        !! a NaN fx.
         class(line_search), intent(in) :: this
             !! The [[line_search]] object.
         class(fcnnvar_helper), intent(inout) :: fcn
@@ -548,7 +559,7 @@ contains
 
         ! Local Variables
         logical :: xcnvrg, fcnvrg, failed
-        integer :: i, n, neval, niter, flag, maxeval
+        integer :: i, n, neval, niter, nmodel, flag, maxeval
         real(real64) :: alam, alam1, alamin, f1, slope, temp, test, tmplam, &
             alpha, tolx, lambdamin, f, fo
 
@@ -574,6 +585,7 @@ contains
 
         ! Input Checking
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
+        if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
         flag = 0
         if (size(xold) /= n) then
             flag = 3
@@ -597,12 +609,19 @@ contains
 
         ! Compute the slope parameter
         slope = dot_product(grad, dir)
-        if (slope >= zero) then
-            ! ERROR: The slope should not be pointing uphill - invalid
-            ! direction.  Return the unchanged point so x is well-defined
-            ! for the caller.
+        if (.not.(slope < zero)) then
+            ! ERROR: The slope should not be pointing uphill or be NaN -
+            ! invalid direction.  Return the unchanged point so x is
+            ! well-defined for the caller.
             x = xold
             if (present(fx)) fx = ieee_value(fx, ieee_quiet_nan)
+            if (present(ib)) ib%fcn_count = neval
+            return
+        end if
+        if (neval >= maxeval) then
+            x = xold
+            if (present(fx)) fx = ieee_value(fx, ieee_quiet_nan)
+            if (present(ib)) ib%fcn_count = neval
             return
         end if
 
@@ -614,6 +633,7 @@ contains
         end do
         alamin = tolx / test
         alam = one
+        nmodel = 0
 
         ! Iteration Loop
         flag = 0 ! Used to check for convergence errors
@@ -636,23 +656,29 @@ contains
                     failed = .true.
                 end if
                 x = xold
+                f = fo
                 xcnvrg = .true.
                 exit
+            else if (.not.ieee_is_finite(f)) then
+                ! The trial left the domain of the function.  Backtrack, and
+                ! exclude this point from the interpolation models.
+                nmodel = 0
+                alam = lambdamin * alam
             else if (f <= fo + alpha * alam * slope) then
                 ! The function has converged
                 fcnvrg = .true.
                 exit
             else
-                ! Convergence has not yet occurred, continue backtracking
-                tmplam = min_backtrack_search(niter, fo, f, f1, alam, &
+                ! Convergence has not yet occurred, continue backtracking.
+                ! Set up parameters for the cubic model as we've already been
+                ! through once with the quadratic model without success.
+                nmodel = nmodel + 1
+                tmplam = min_backtrack_search(nmodel, fo, f, f1, alam, &
                     alam1, slope)
+                alam1 = alam
+                f1 = f
+                alam = max(tmplam, lambdamin * alam)
             end if
-
-            ! Set up parameters for the cubic model as we've already been
-            ! through once with the quadratic model without success.
-            alam1 = alam
-            f1 = f
-            alam = max(tmplam, lambdamin * alam)
 
             ! Ensure we haven't performed too many function evaluations
             if (neval >= maxeval) then
