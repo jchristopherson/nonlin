@@ -203,6 +203,7 @@ contains
         ! Input Check
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
         if (size(x) /= ndim) error stop NL_INVALID_INPUT_ERROR
+        if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
 
         ! Ensure that if an initial simplex was defined, that it is
         ! appropriately sized.  If not, simply create a new simplex of the
@@ -240,10 +241,20 @@ contains
         end if
 
         ! Evaluate the function at each vertex of the simplex
+        flag = 0
+        fval = nan
         do i = 1, npts
+            if (neval >= maxeval) then
+                flag = 1
+                if (neval > 0) then
+                    ilo = minloc(f(1:neval), dim = 1)
+                    x = this%m_simplex(:,ilo)
+                end if
+                go to 900
+            end if
             f(i) = fcn%fcn(this%m_simplex(:,i), args)
+            neval = neval + 1
         end do
-        neval = npts
         fval = f(1)
 
         do i = 1, ndim
@@ -251,8 +262,7 @@ contains
         end do
 
         ! Main Loop
-        flag = 0 ! Used to check for convergence errors
-        do
+        main_loop : do
             ! Update the iteration counter
             iter = iter + 1
 
@@ -298,6 +308,10 @@ contains
                 fcnvrg = .true.
                 exit
             end if
+            if (neval >= maxeval) then
+                flag = 1
+                exit
+            end if
 
             ! Start of a new iteration by reflecting the simplex at its largest
             ! point.
@@ -307,12 +321,20 @@ contains
                 ! The result of the reflection is better than the current
                 ! best point.  As a result, try a factor of 2 in the reflected
                 ! direction.  Again, the highest point is of interest.
+                if (neval >= maxeval) then
+                    flag = 1
+                    exit main_loop
+                end if
                 ftry = this%extrapolate(fcn, f, pcent, ihi, two, neval, work, &
                     args = args)
             else if (ftry >= f(ihi2)) then
                 ! The reflected point is worse than the second highest, so look
                 ! for an intermediate lower point (contract the simplex)
                 fsave = f(ihi)
+                if (neval >= maxeval) then
+                    flag = 1
+                    exit main_loop
+                end if
                 ftry = this%extrapolate(fcn, f, pcent, ihi, half, neval, work, &
                     args = args)
                 if (ftry >= fsave) then
@@ -320,13 +342,17 @@ contains
                     ! the low point.
                     do i = 1, npts
                         if (i /= ilo) then
+                            if (neval >= maxeval) then
+                                flag = 1
+                                exit main_loop
+                            end if
                             pcent = half * (this%m_simplex(:,i) + &
                                 this%m_simplex(:,ilo))
                             this%m_simplex(:,i) = pcent
                             f(i) = fcn%fcn(pcent, args)
+                            neval = neval + 1
                         end if
                     end do
-                    neval = neval + npts
                     do i = 1, ndim
                         pcent(i) = sum(this%m_simplex(i,:))
                     end do
@@ -342,13 +368,9 @@ contains
                 print "(A, E10.3)", "Convergence Parameter: ", rtol
             end if
 
-            ! Ensure we haven't made too many function evaluations
-            if (neval >= maxeval) then
-                flag = 1
-                exit
-            end if
-        end do
+        end do main_loop
 
+    900 continue
         ! Report out iteration statistics
         if (present(ib)) then
             ib%iter_count = iter
@@ -615,8 +637,8 @@ contains
         real(real64), parameter :: factor = 1.0d2
 
         ! Local Variables
-        logical :: xcnvrg, gcnvrg, curvature
-        integer :: i, n, maxeval, neval, ngrad, flag, iter
+        logical :: xcnvrg, gcnvrg, curvature, gradient_completed
+        integer :: i, n, maxeval, neval, ngrad, flag, iter, lsmax, fd_evals
         real(real64) :: xtol, gtol, fp, stpmax, fret, xtest, gtest, temp, ydx
         real(real64), allocatable, dimension(:) :: g, dx, u, v, y, gold, xnew, bdx
         real(real64), allocatable, dimension(:,:) :: r
@@ -640,11 +662,14 @@ contains
             if (.not.this%is_line_search_defined()) &
                 call this%set_default_line_search()
             call this%get_line_search(ls)
+            lsmax = ls%get_max_fcn_evals()
+            if (lsmax < 1) error stop NL_INVALID_INPUT_ERROR
         end if
 
         ! Input Check
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
         if (size(x) /= n) error stop NL_INVALID_INPUT_ERROR
+        if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
 
         ! Local Memory Allocation
         allocate( &
@@ -662,8 +687,16 @@ contains
 
         ! Process
         fp = fcn%fcn(x, args)
-        call fcn%gradient(x, g, fv = fp, args = args)
         neval = 1
+        flag = 0
+        call fcn%gradient(x, g, fv = fp, args = args, &
+            max_fcn_evals = maxeval - neval, fcn_count = fd_evals, &
+            completed = gradient_completed)
+        neval = neval + fd_evals
+        if (.not.gradient_completed) then
+            flag = 1
+            go to 900
+        end if
         ngrad = 1
 
         ! Check for a "zero" gradient at the initial point
@@ -673,9 +706,12 @@ contains
         end if
 
         ! Main Loop
-        flag = 0
         if (.not.gcnvrg) then
             do
+                if (neval >= maxeval) then
+                    flag = 1
+                    exit
+                end if
                 ! Update the iteration counter
                 iter = iter + 1
 
@@ -689,6 +725,7 @@ contains
                 ! Perform the line search
                 if (this%get_use_line_search()) then
                     call limit_search_vector(dx, stpmax)
+                    call ls%set_max_fcn_evals(min(lsmax, maxeval - neval))
                     call ls%search(fcn, x, g, dx, xnew, fp, fret, lib, &
                         args = args)
                     neval = neval + lib%fcn_count
@@ -710,7 +747,14 @@ contains
                     x(i) = xnew(i)
                     gold(i) = g(i)
                 end do
-                call fcn%gradient(x, g, fv = fp, args = args)
+                call fcn%gradient(x, g, fv = fp, args = args, &
+                    max_fcn_evals = maxeval - neval, fcn_count = fd_evals, &
+                    completed = gradient_completed)
+                neval = neval + fd_evals
+                if (.not.gradient_completed) then
+                    flag = 1
+                    exit
+                end if
                 ngrad = ngrad + 1
 
                 ! Test for convergence on the change in X
@@ -787,6 +831,7 @@ contains
             end do
         end if
 
+    900 continue
         ! Report out iteration statistics
         if (present(ib)) then
             ib%iter_count = iter

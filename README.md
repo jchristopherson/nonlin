@@ -43,6 +43,17 @@ The library also provides polynomial evaluation, fitting, arithmetic, and root c
 - Vector Jacobian evaluation is serial by default. Set `obj%set_thread_count(n)` to request OpenMP workers for user-JVP, AD or finite-difference **columns**. This does not parallelize entire solver iterations, user-supplied full Jacobians, or an individual JVP.
 - Multi-threaded callbacks must be thread-safe. Do not evaluate the same helper concurrently from separate callers; its workspaces are mutable. More threads are not necessarily faster for small or inexpensive problems.
 
+Solver evaluation limits and `iteration_behavior%fcn_count` include direct
+objective or residual evaluations, line-search trials, and evaluations used
+for finite-difference derivatives. A solver stops without computing a partial
+finite-difference derivative if the remaining budget is insufficient, so it
+may stop below the limit. Derivative computations are also reported in the
+gradient or Jacobian count. Dense and scalar solvers do not count work inside
+user derivative callbacks or AD derivative calculations; JFNK's AD and FD JVP
+accounting is described below. Continuation counts homotopy evaluations and
+helper calls inside its derivative bindings; custom callbacks are responsible
+for work they perform outside the helper.
+
 For a manually computed **exact Newton** direction `p` satisfying `J(xold)*p = -F(xold)`, `line_search%search_newton` performs residual-norm backtracking without a gradient. Pass `dir = p`, or pass an already shortened `dir = beta*p` together with `step_scale = beta` in `(0, 1]`; the routine does not rescale `dir`. An optional `fold` supplies `0.5*dot_product(F(xold), F(xold))` to avoid reevaluating the initial residual. Check for a root before calling. The caller must ensure the Newton-step and `fold` assumptions hold; do not use this shortcut for inexact Newton–Krylov or quasi-Newton directions.
 
 For an inexact direction with a known merit directional derivative `dot_product(F(xold), J(xold)*p)`, use `line_search%search_directional` instead; it does not require the full gradient.

@@ -43,6 +43,8 @@ module nonlin_test_iteration
     public :: test_iteration_nelder_mead
     public :: test_iteration_bfgs
     public :: test_convergence_history_storage
+    public :: test_evaluation_budgets
+    public :: test_fd_evaluation_budgets
 
     ! Number of times each user routine has been called since the last reset
     integer, save :: n_fcn = 0
@@ -50,6 +52,394 @@ module nonlin_test_iteration
     integer, save :: n_jac = 0
     integer, save :: n_grad = 0
 contains
+    subroutine budget_residual(x, f, args)
+        real(real64), intent(in) :: x(:)
+        real(real64), intent(out) :: f(:)
+        class(*), intent(in), optional :: args
+        n_fcn = n_fcn + 1
+        f(1) = x(1)**2 - 1.0d0
+    end subroutine
+
+    subroutine budget_jacobian(x, j, args)
+        real(real64), intent(in) :: x(:)
+        real(real64), intent(out) :: j(:,:)
+        class(*), intent(in), optional :: args
+        j(1,1) = 2.0d0 * x(1)
+    end subroutine
+
+    function budget_quadratic(x, args) result(f)
+        real(real64), intent(in) :: x(:)
+        class(*), intent(in), optional :: args
+        real(real64) :: f
+        n_fcn = n_fcn + 1
+        f = 0.5d0 * sum((x - 1.0d0)**2)
+    end function
+
+    subroutine budget_gradient(x, g, args)
+        real(real64), intent(in) :: x(:)
+        real(real64), intent(out) :: g(:)
+        class(*), intent(in), optional :: args
+        g = x - 1.0d0
+    end subroutine
+
+    function budget_plateau(x, args) result(f)
+        real(real64), intent(in) :: x(:)
+        class(*), intent(in), optional :: args
+        real(real64) :: f
+        n_fcn = n_fcn + 1
+        f = 1.0d0
+        if (all(x == 0.0d0)) f = 0.0d0
+    end function
+
+    function test_evaluation_budgets() result(check)
+        type(bfgs) :: optimizer
+        type(nelder_mead) :: simplex, shrinking
+        type(newton_solver) :: newton
+        type(quasi_newton_solver) :: quasi
+        type(least_squares_solver) :: least
+        type(brent_solver) :: brent
+        type(newton_1var_solver) :: scalar_newton
+        type(fcnnvar_helper) :: objective
+        type(vecfcn_helper) :: equations
+        type(fcn1var_helper) :: scalar
+        type(line_search) :: search
+        class(line_search), allocatable :: saved_search
+        type(iteration_behavior) :: ib
+        type(value_pair) :: limits
+        procedure(fcnnvar), pointer :: objective_fcn
+        procedure(gradientfcn), pointer :: gradient
+        procedure(vecfcn), pointer :: residual
+        procedure(jacobianfcn), pointer :: jacobian
+        procedure(fcn1var), pointer :: scalar_fcn, derivative
+        real(real64) :: x(2), xv(1), fv(1), f, xs, trial(2)
+        integer :: budget, mode
+        logical :: check
+
+        check = .false.
+        objective_fcn => rosenbrock
+        gradient => rosenbrock_grad
+        call objective%set_fcn(objective_fcn, 2)
+        call objective%set_gradient_fcn(gradient)
+        call search%set_max_fcn_evals(10)
+        call optimizer%set_line_search(search)
+        do budget = 1, 3
+            call optimizer%set_max_fcn_evals(budget)
+            x = [-1.2d0, 1.0d0]
+            call reset_counts()
+            call optimizer%solve(objective, x, f, ib)
+            if (n_fcn /= budget .or. ib%fcn_count /= n_fcn .or. &
+                .not.ieee_is_nan(f)) then
+                print *, "BFGS evaluation budget exceeded or misreported", budget, n_fcn, ib%fcn_count
+                return
+            end if
+        end do
+        call optimizer%get_line_search(saved_search)
+        if (saved_search%get_max_fcn_evals() /= 10) return
+        call search%set_max_fcn_evals(1)
+        call optimizer%set_line_search(search)
+        call optimizer%set_max_fcn_evals(10)
+        x = [-1.2d0, 1.0d0]
+        call reset_counts()
+        call optimizer%solve(objective, x, f, ib)
+        if (n_fcn /= 2 .or. ib%fcn_count /= 2 .or. &
+            .not.ieee_is_nan(f)) return
+
+        objective_fcn => budget_quadratic
+        gradient => budget_gradient
+        call objective%set_fcn(objective_fcn, 2)
+        call objective%set_gradient_fcn(gradient)
+        call optimizer%set_max_fcn_evals(2)
+        x = 2.0d0
+        call reset_counts()
+        call optimizer%solve(objective, x, f, ib)
+        if (n_fcn /= 2 .or. ib%fcn_count /= 2 .or. &
+            .not.ib%converge_on_zero_diff .or. f /= 0.0d0) return
+        call optimizer%set_use_line_search(.false.)
+        call optimizer%set_max_fcn_evals(1)
+        x = 2.0d0
+        call reset_counts()
+        call optimizer%solve(objective, x, f, ib)
+        if (n_fcn /= 1 .or. ib%fcn_count /= 1 .or. &
+            .not.ieee_is_nan(f)) return
+
+        ! The initial value itself can exhaust a standalone search's budget.
+        call search%set_max_fcn_evals(1)
+        x = [-1.2d0, 1.0d0]
+        call reset_counts()
+        call search%search(objective, x, [1.0d0, 1.0d0], &
+            [-1.0d0, -1.0d0], trial, fx = f, ib = ib)
+        if (n_fcn /= 1 .or. ib%fcn_count /= 1 .or. &
+            .not.ieee_is_nan(f) .or. any(trial /= x)) return
+        call reset_counts()
+        call search%search(objective, x, [1.0d0, 1.0d0], &
+            [1.0d0, 1.0d0], trial, fx = f, ib = ib)
+        if (n_fcn /= 1 .or. ib%fcn_count /= 1 .or. &
+            .not.ieee_is_nan(f)) return
+
+        objective_fcn => rosenbrock
+        call objective%set_fcn(objective_fcn, 2)
+        do budget = 1, 8
+            call simplex%set_max_fcn_evals(budget)
+            x = [-1.2d0, 1.0d0]
+            call reset_counts()
+            call simplex%solve(objective, x, f, ib)
+            if (n_fcn /= budget .or. ib%fcn_count /= n_fcn) then
+                print *, "Nelder-Mead evaluation budget exceeded or misreported", budget, n_fcn, ib%fcn_count
+                return
+            end if
+        end do
+        objective_fcn => budget_plateau
+        call objective%set_fcn(objective_fcn, 2)
+        call shrinking%set_tolerance(0.0d0)
+        call shrinking%set_max_fcn_evals(7)
+        x = 0.0d0
+        call reset_counts()
+        call shrinking%solve(objective, x, f, ib)
+        if (n_fcn /= 7 .or. ib%fcn_count /= n_fcn) then
+            print *, "Nelder-Mead shrink evaluation count is incorrect", n_fcn, ib%fcn_count
+            return
+        end if
+
+        residual => budget_residual
+        jacobian => budget_jacobian
+        call equations%set_fcn(residual, 1, 1)
+        call equations%set_jacobian(jacobian)
+        do mode = 1, 3
+            do budget = 1, 3
+                xv = 0.1d0
+                call reset_counts()
+                select case (mode)
+                case (1)
+                    call newton%set_max_fcn_evals(budget)
+                    call newton%solve(equations, xv, fv, ib)
+                case (2)
+                    call quasi%set_max_fcn_evals(budget)
+                    call quasi%solve(equations, xv, fv, ib)
+                case (3)
+                    call least%set_max_fcn_evals(budget)
+                    call least%solve(equations, xv, fv, ib)
+                end select
+                if (n_fcn > budget .or. ib%fcn_count /= n_fcn) then
+                    print *, "Dense solver evaluation budget exceeded", mode, budget, n_fcn, ib%fcn_count
+                    return
+                end if
+            end do
+        end do
+        do mode = 1, 2
+            call newton%set_use_line_search(.false.)
+            call quasi%set_use_line_search(.false.)
+            xv = 0.1d0
+            call reset_counts()
+            if (mode == 1) then
+                call newton%set_max_fcn_evals(1)
+                call newton%solve(equations, xv, fv, ib)
+            else
+                call quasi%set_max_fcn_evals(1)
+                call quasi%solve(equations, xv, fv, ib)
+            end if
+            if (n_fcn /= 1 .or. ib%fcn_count /= 1 .or. &
+                .not.ieee_is_nan(fv(1))) return
+        end do
+
+        scalar_fcn => f_cubic
+        derivative => df_cubic
+        call scalar%set_fcn(scalar_fcn)
+        call scalar%set_diff(derivative)
+        limits = value_pair(0.0d0, 2.0d0)
+        do budget = 1, 6
+            call brent%set_max_fcn_evals(budget)
+            call reset_counts()
+            call brent%solve(scalar, xs, limits, f, ib)
+            if (n_fcn > budget .or. ib%fcn_count /= n_fcn) return
+            call scalar_newton%set_max_fcn_evals(budget)
+            call reset_counts()
+            call scalar_newton%solve(scalar, xs, limits, f, ib)
+            if (n_fcn > budget .or. ib%fcn_count /= n_fcn) return
+        end do
+        limits = value_pair(2.0d0**(1.0d0 / 3.0d0), 2.0d0)
+        call brent%set_max_fcn_evals(1)
+        call reset_counts()
+        call brent%solve(scalar, xs, limits, f, ib)
+        if (n_fcn /= 1 .or. .not.ib%converge_on_fcn .or. &
+            .not.ieee_is_finite(f)) return
+        call scalar_newton%set_max_fcn_evals(1)
+        call reset_counts()
+        call scalar_newton%solve(scalar, xs, limits, f, ib)
+        if (n_fcn /= 1 .or. .not.ib%converge_on_fcn .or. &
+            .not.ieee_is_finite(f)) return
+        limits = value_pair(0.0d0, 2.0d0 * 2.0d0**(1.0d0 / 3.0d0))
+        call scalar_newton%set_max_fcn_evals(3)
+        call reset_counts()
+        call scalar_newton%solve(scalar, xs, limits, f, ib)
+        if (n_fcn /= 3 .or. .not.ib%converge_on_fcn .or. &
+            .not.ieee_is_finite(f)) return
+        check = .true.
+    end function
+
+    function test_fd_evaluation_budgets() result(check)
+        type(bfgs) :: optimizer
+        type(newton_solver) :: newton
+        type(quasi_newton_solver) :: quasi
+        type(least_squares_solver) :: least
+        type(constrained_least_squares_solver) :: constrained
+        type(continuation_solver) :: continuation
+        type(newton_1var_solver) :: scalar_newton
+        type(fcnnvar_helper) :: objective
+        type(vecfcn_helper) :: equations
+        type(fcn1var_helper) :: scalar
+        type(iteration_behavior) :: ib
+        type(value_pair) :: limits
+        procedure(fcnnvar), pointer :: objective_fcn
+        procedure(vecfcn), pointer :: residual
+        procedure(fcn1var), pointer :: scalar_fcn
+        real(real64) :: x(2), f(2), value, xs, grad(2), jac(2,2)
+        integer :: budget, mode, threads, count
+        logical :: check, completed, exhausted
+
+        check = .false.
+        objective_fcn => budget_quadratic
+        call objective%set_fcn(objective_fcn, 2)
+        call optimizer%set_tolerance(1.0d-6)
+        do budget = 1, 8
+            call optimizer%set_max_fcn_evals(budget)
+            x = 2.0d0
+            call reset_counts()
+            call optimizer%solve(objective, x, value, ib)
+            if (n_fcn > budget .or. ib%fcn_count /= n_fcn) then
+                print *, "BFGS FD count or budget incorrect", budget, n_fcn, ib%fcn_count
+                return
+            end if
+            if (budget < 3 .and. (n_fcn /= 1 .or. ib%gradient_count /= 0)) return
+            if (budget == 5 .and. (n_fcn /= 4 .or. &
+                .not.ieee_is_nan(value))) return
+            if (budget == 6 .and. (.not.ib%converge_on_zero_diff .or. &
+                .not.ieee_is_finite(value))) return
+        end do
+        call optimizer%set_max_fcn_evals(2)
+        x = 2.0d0
+        call reset_counts()
+        call optimizer%solve(objective, x)
+        if (n_fcn /= 1) return
+        objective_fcn => rosenbrock
+        call objective%set_fcn(objective_fcn, 2)
+        call optimizer%set_max_fcn_evals(20)
+        x = [-1.2d0, 1.0d0]
+        call reset_counts()
+        call optimizer%solve(objective, x, value, ib)
+        if (n_fcn /= ib%fcn_count .or. n_fcn > 20 .or. &
+            n_fcn - 1 - 2 * ib%gradient_count < 2) then
+            print *, "FD BFGS line-search trials were not counted", &
+                n_fcn, ib%fcn_count, ib%gradient_count
+            return
+        end if
+
+        objective_fcn => budget_quadratic
+        call objective%set_fcn(objective_fcn, 2)
+        x = 2.0d0
+        call reset_counts()
+        call objective%gradient(x, grad, max_fcn_evals = 2, &
+            fcn_count = count, completed = completed)
+        if (completed .or. count /= 0 .or. n_fcn /= 0) return
+        call objective%gradient(x, grad, max_fcn_evals = 3, &
+            fcn_count = count, completed = completed)
+        if (.not.completed .or. count /= 3 .or. n_fcn /= 3) return
+
+        residual => f_system
+        call equations%set_fcn(residual, 2, 2)
+        do threads = 1, 2
+            call equations%set_thread_count(threads)
+            x = [4.0d0, 2.0d0]
+            call reset_counts()
+            call equations%begin_evaluation_counting(2)
+            call equations%jacobian(x, jac)
+            call equations%end_evaluation_counting(count, exhausted)
+            if (.not.exhausted .or. count /= 0 .or. n_fcn /= 0) return
+            call equations%begin_evaluation_counting(3)
+            call equations%jacobian(x, jac)
+            call equations%end_evaluation_counting(count, exhausted)
+            if (exhausted .or. count /= 3 .or. n_fcn /= 3) return
+
+            do mode = 1, 6
+                do budget = 1, 9
+                    x = [4.0d0, 2.0d0]
+                    call reset_counts()
+                    select case (mode)
+                    case (1)
+                        call newton%set_max_fcn_evals(budget)
+                        call newton%solve(equations, x, f, ib)
+                    case (2)
+                        call quasi%set_max_fcn_evals(budget)
+                        call quasi%solve(equations, x, f, ib)
+                    case (3)
+                        call least%set_max_fcn_evals(budget)
+                        call least%solve(equations, x, f, ib)
+                    case (4)
+                        call constrained%set_max_fcn_evals(budget)
+                        call constrained%solve(equations, x, f, ib)
+                    case (5, 6)
+                        call continuation%set_use_pseudo_arclength(mode == 6)
+                        call continuation%set_max_fcn_evals(budget)
+                        call continuation%solve(equations, x, f, ib)
+                    end select
+                    if (n_fcn > budget .or. ib%fcn_count /= n_fcn) then
+                        print *, "FD solver count or budget incorrect", &
+                            threads, mode, budget, n_fcn, ib%fcn_count
+                        return
+                    end if
+                    if (mode <= 4 .and. budget < 3 .and. n_fcn /= 1) return
+                end do
+            end do
+        end do
+        call equations%set_thread_count(1)
+        do mode = 1, 4
+            x = [4.0d0, 2.0d0]
+            call reset_counts()
+            select case (mode)
+            case (1)
+                call newton%set_max_fcn_evals(1000)
+                call newton%solve(equations, x, f, ib)
+            case (2)
+                call quasi%set_max_fcn_evals(1000)
+                call quasi%solve(equations, x, f, ib)
+            case (3)
+                call least%set_max_fcn_evals(1000)
+                call least%solve(equations, x, f, ib)
+            case (4)
+                call constrained%set_max_fcn_evals(1000)
+                call constrained%solve(equations, x, f, ib)
+            end select
+            if (n_fcn /= ib%fcn_count .or. n_fcn > 1000 .or. &
+                .not.all(ieee_is_finite(f)) .or. maxval(abs(f)) > 1.0d-5) then
+                print *, "FD solver failed with sufficient budget", mode, n_fcn, f
+                return
+            end if
+        end do
+        call newton%set_max_fcn_evals(2)
+        x = [4.0d0, 2.0d0]
+        call reset_counts()
+        call newton%solve(equations, x, f)
+        if (n_fcn /= 1 .or. .not.all(ieee_is_nan(f))) return
+
+        scalar_fcn => f_cubic
+        call scalar%set_fcn(scalar_fcn)
+        limits = value_pair(0.0d0, 2.0d0)
+        do budget = 1, 14
+            call scalar_newton%set_max_fcn_evals(budget)
+            call reset_counts()
+            call scalar_newton%solve(scalar, xs, limits, value, ib)
+            if (n_fcn > budget .or. ib%fcn_count /= n_fcn) then
+                print *, "Scalar FD count or budget incorrect", budget, n_fcn, ib%fcn_count
+                return
+            end if
+        end do
+        call scalar_newton%set_max_fcn_evals(100)
+        call reset_counts()
+        call scalar_newton%solve(scalar, xs, limits, value, ib)
+        if (n_fcn /= ib%fcn_count .or. n_fcn > 100 .or. &
+            .not.ieee_is_finite(value) .or. abs(value) > 1.0d-6) return
+        check = .true.
+    end function
+
 ! ******************************************************************************
 ! USER ROUTINES
 ! ------------------------------------------------------------------------------
@@ -88,6 +478,7 @@ contains
         real(real64), intent(in), dimension(:) :: x
         real(real64), intent(out), dimension(:) :: f
         class(*), intent(in), optional :: args
+!$omp atomic update
         n_fcn = n_fcn + 1
         f(1) = x(1)**2 + x(2)**2 - 34.0d0
         f(2) = x(1)**2 - 2.0d0 * x(2)**2 - 7.0d0
@@ -270,8 +661,7 @@ contains
                 if (ib%fcn_count /= n_fcn .or. &
                     ib%jacobian_count /= n_diff) check = .false.
             else
-                if (ib%fcn_count + ib%jacobian_count /= n_fcn) &
-                    check = .false.
+                if (ib%fcn_count /= n_fcn) check = .false.
             end if
         end do
 

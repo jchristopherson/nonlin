@@ -154,6 +154,9 @@ module nonlin_multi_eqn_mult_var
             !! routine is supplied.
         procedure(jacobian_vector_fcn), private, pointer, nopass :: m_jvp => null()
             !! Optional user-supplied Jacobian-vector product.
+        logical, private :: m_count_evaluations = .false.
+        logical, private :: m_evaluation_budget_exhausted = .false.
+        integer, private :: m_evaluation_budget = 0, m_evaluation_count = 0
     contains
         procedure, public :: set_fcn => vfh_set_fcn
         procedure, public :: set_auto_fcn => vfh_set_auto_fcn
@@ -176,6 +179,8 @@ module nonlin_multi_eqn_mult_var
         procedure, public :: jacobian_vector_counted => vfh_jvp_counted
         procedure, public :: has_automatic_function => vfh_has_auto_fcn
         procedure, public :: has_jacobian_vector => vfh_has_jvp
+        procedure, public :: begin_evaluation_counting => vfh_begin_evaluation_counting
+        procedure, public :: end_evaluation_counting => vfh_end_evaluation_counting
     end type
 
     type, abstract :: equation_solver
@@ -428,6 +433,34 @@ contains
     end subroutine
 
 ! ------------------------------------------------------------------------------
+    subroutine vfh_begin_evaluation_counting(this, budget)
+        !! Counts helper function calls until end_evaluation_counting is called.
+        !! Calls beyond BUDGET return NaNs and set the exhaustion status. A
+        !! finite-difference Jacobian is not started unless it fits in BUDGET.
+        class(vecfcn_helper), intent(inout) :: this
+        integer, intent(in) :: budget
+
+        if (budget < 0 .or. this%m_count_evaluations) &
+            error stop NL_INVALID_INPUT_ERROR
+        this%m_evaluation_budget = budget
+        this%m_evaluation_count = 0
+        this%m_evaluation_budget_exhausted = .false.
+        this%m_count_evaluations = .true.
+    end subroutine
+
+    subroutine vfh_end_evaluation_counting(this, count, exhausted)
+        !! Returns the number of calls and whether the budget prevented work.
+        class(vecfcn_helper), intent(inout) :: this
+        integer, intent(out) :: count
+        logical, intent(out) :: exhausted
+
+        if (.not.this%m_count_evaluations) error stop NL_INVALID_OPERATION_ERROR
+        count = this%m_evaluation_count
+        exhausted = this%m_evaluation_budget_exhausted
+        this%m_count_evaluations = .false.
+    end subroutine
+
+! ------------------------------------------------------------------------------
     subroutine vfh_fcn(this, x, f, args)
         !! Executes the routine containing the system of equations to
         !! solve.  No action is taken if the pointer to the subroutine has not
@@ -442,6 +475,23 @@ contains
         class(*), intent(in), optional :: args
             !! An optional argument to allow the user to communicate with
             !! the routine.
+        logical :: allowed
+
+        allowed = .true.
+        if (this%m_count_evaluations) then
+!$omp critical(nonlin_evaluation_budget)
+            if (this%m_evaluation_count >= this%m_evaluation_budget) then
+                this%m_evaluation_budget_exhausted = .true.
+                allowed = .false.
+            else
+                this%m_evaluation_count = this%m_evaluation_count + 1
+            end if
+!$omp end critical(nonlin_evaluation_budget)
+        end if
+        if (.not.allowed) then
+            f = ieee_value(0.0d0, ieee_quiet_nan)
+            return
+        end if
         if (associated(this%m_autofcn)) then
             if (.not.this%m_workspace%validate_size(size(x), size(f), &
                 nthreads = this%get_thread_count())) &
@@ -486,7 +536,7 @@ contains
         real(real64), parameter :: zero = 0.0d0
 
         ! Local Variables
-        integer :: j, m, n, flag, nt, tid
+        integer :: j, m, n, flag, nt, tid, needed
         integer, allocatable :: jvp_status(:)
         real(real64) :: eps, epsmch, h, temp
         real(real64), allocatable :: directions(:,:)
@@ -549,6 +599,15 @@ contains
                 args = args, nthreads = this%get_thread_count())
         else
             ! Compute the Jacobian via finite differences
+            if (this%m_count_evaluations) then
+                needed = n
+                if (.not.present(fv)) needed = needed + 1
+                if (needed > this%m_evaluation_budget - this%m_evaluation_count) then
+                    this%m_evaluation_budget_exhausted = .true.
+                    jac = ieee_value(0.0d0, ieee_quiet_nan)
+                    return
+                end if
+            end if
             if (allocated(this%m_fwork)) then
                 if (size(this%m_fwork) /= m) then
                     deallocate(this%m_fwork)

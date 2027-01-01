@@ -188,9 +188,9 @@ contains
 
         ! Local Variables
         logical :: xcnvrg, fcnvrg, gcnvrg, stop_requested, require_fcn, &
-            rank_deficient
+            rank_deficient, budget_exhausted
         integer :: i, neqn, nvar, flag, neval, iter, j, l, maxeval, &
-            njac, lwork, info
+            njac, lwork, info, fd_evals
         integer, allocatable, dimension(:) :: jpvt
         real(real64) :: ftol, xtol, gtol, fac, eps, fnorm, par, xnorm, delta, &
             sm, temp, gnorm, pnorm, fnorm1, actred, temp1, temp2, prered, &
@@ -224,6 +224,7 @@ contains
         ! Input Check
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
         if (nvar <= 0 .or. neqn <= 0) error stop NL_INVALID_INPUT_ERROR
+        if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
         if (nvar > neqn) error stop NL_UNDERDEFINED_PROBLEM_ERROR
         flag = 0
         if (size(x) /= nvar) then
@@ -293,7 +294,14 @@ contains
         flag = 0
         do
             ! Evaluate the Jacobian
+            call fcn%begin_evaluation_counting(maxeval - neval)
             call fcn%jacobian(x, jac, fvec, args = args)
+            call fcn%end_evaluation_counting(fd_evals, budget_exhausted)
+            neval = neval + fd_evals
+            if (budget_exhausted) then
+                flag = NL_CONVERGENCE_ERROR
+                exit
+            end if
             njac = njac + 1
             if (.not.all(ieee_is_finite(jac))) then
                 flag = NL_CONVERGENCE_ERROR
@@ -364,6 +372,10 @@ contains
 
             ! Inner Loop
             do
+                if (neval >= maxeval) then
+                    flag = NL_CONVERGENCE_ERROR
+                    exit
+                end if
                 ! Determine the Levenberg-Marquardt parameter
                 call lmpar(jac, jpvt, diag, qtf, delta, par, wa1, wa2, wa3, wa4)
 
@@ -976,8 +988,8 @@ contains
 
         ! Local Variables
         logical :: converged, xcnvrg, fcnvrg, gcnvrg, accepted, trust_step
-        logical :: small_step, small_reduction, stop_requested
-        integer :: k, neqn, nvar, neval, iter, njac, maxeval, flag
+        logical :: small_step, small_reduction, stop_requested, budget_exhausted
+        integer :: k, neqn, nvar, neval, iter, njac, maxeval, flag, fd_evals
         real(real64) :: xnorm, fnorm, gnorm, factor, fnewnorm, ftol, gtol, &
             xtol, actred, prered, rho, delta, stepscale, dderiv
         real(real64), allocatable, dimension(:) :: tau, Jp, s, g, p, xnew, &
@@ -1011,6 +1023,7 @@ contains
         ! Input Check
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
         if (nvar > neqn) error stop NL_UNDERDEFINED_PROBLEM_ERROR
+        if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
         flag = 0
         if (size(x) /= nvar) then
             flag = 3
@@ -1066,7 +1079,11 @@ contains
             if (stop_requested) exit outer
 
             ! Evaluate the Jacobian
+            call fcn%begin_evaluation_counting(maxeval - neval)
             call fcn%jacobian(x, jac, fv = fvec, args = args)
+            call fcn%end_evaluation_counting(fd_evals, budget_exhausted)
+            neval = neval + fd_evals
+            if (budget_exhausted) exit outer
             njac = njac + 1
             if (.not.all(ieee_is_finite(jac))) exit outer
 
@@ -1151,6 +1168,7 @@ contains
                 else
                     stepscale = this%get_step_scaling_factor()
                     backtrack : do k = 1, ls_max_iter
+                        if (neval >= maxeval) exit backtrack
                         xnew = x + stepscale * p
                         call this%apply_limits(xnew)
                         call fcn%fcn(xnew, fnew, args)

@@ -368,6 +368,7 @@ contains
 
         ! Input Checking
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
+        if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
         flag = 0
         if (size(xold) /= n) then
             flag = 3
@@ -417,6 +418,12 @@ contains
                 call fcn%fcn(x, fvec, args)
                 neval = neval + 1
             end if
+            if (present(fx)) fx = ieee_value(fx, ieee_quiet_nan)
+            if (present(ib)) ib%fcn_count = neval
+            return
+        end if
+        if (neval >= maxeval) then
+            x = xold
             if (present(fx)) fx = ieee_value(fx, ieee_quiet_nan)
             if (present(ib)) ib%fcn_count = neval
             return
@@ -578,6 +585,7 @@ contains
 
         ! Input Checking
         if (.not.fcn%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
+        if (maxeval < 1) error stop NL_INVALID_INPUT_ERROR
         flag = 0
         if (size(xold) /= n) then
             flag = 3
@@ -607,6 +615,13 @@ contains
             ! well-defined for the caller.
             x = xold
             if (present(fx)) fx = ieee_value(fx, ieee_quiet_nan)
+            if (present(ib)) ib%fcn_count = neval
+            return
+        end if
+        if (neval >= maxeval) then
+            x = xold
+            if (present(fx)) fx = ieee_value(fx, ieee_quiet_nan)
+            if (present(ib)) ib%fcn_count = neval
             return
         end if
 

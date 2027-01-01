@@ -22,6 +22,7 @@
 !
 module nonlin_multi_var
     use iso_fortran_env
+    use ieee_arithmetic, only : ieee_value, ieee_quiet_nan
     use nonlin_types
     use nonlin_error_handling
     use autodiff
@@ -231,7 +232,7 @@ contains
     end function
 
 ! ------------------------------------------------------------------------------
-    subroutine fnh_grad_fcn(this, x, g, fv, args)
+    subroutine fnh_grad_fcn(this, x, g, fv, args, max_fcn_evals, fcn_count, completed)
         !! Computes the gradient of the function.
         class(fcnnvar_helper), intent(inout) :: this
             !! The [[fcnnvar_helper]] object.
@@ -247,12 +248,19 @@ contains
         class(*), intent(in), optional :: args
             !! An optional argument to allow the user to communicate with
             !! the routine.
+        integer, intent(in), optional :: max_fcn_evals
+            !! Maximum function evaluations available for finite differences.
+        integer, intent(out), optional :: fcn_count
+            !! Finite-difference function evaluations used for the gradient.
+        logical, intent(out), optional :: completed
+            !! False if the finite-difference gradient did not fit the budget;
+            !! in that case G is returned as NaN.
 
         ! Parameters
         real(real64), parameter :: zero = 0.0d0
 
         ! Local Variables
-        integer :: j, n, flag
+        integer :: j, n, flag, needed
         real(real64) :: eps, epsmch, h, temp, f, f1
 
         ! Initialization
@@ -266,6 +274,11 @@ contains
             flag = 3
         end if
         if (flag /= 0) error stop flag
+        if (present(max_fcn_evals)) then
+            if (max_fcn_evals < 0) error stop NL_INVALID_INPUT_ERROR
+        end if
+        if (present(fcn_count)) fcn_count = 0
+        if (present(completed)) completed = .true.
 
         ! Process
         if (.not.this%is_fcn_defined()) error stop NL_UNDEFINED_FUNCTION_ERROR
@@ -279,6 +292,15 @@ contains
             call gradient(this%m_autofcn, x, g, work = this%m_workspace, args = args)
         else
             ! Compute the gradient via finite differences
+            needed = n
+            if (.not.present(fv)) needed = needed + 1
+            if (present(max_fcn_evals)) then
+                if (needed > max_fcn_evals) then
+                    g = ieee_value(0.0d0, ieee_quiet_nan)
+                    if (present(completed)) completed = .false.
+                    return
+                end if
+            end if
             if (present(fv)) then
                 f = fv
             else
@@ -299,6 +321,7 @@ contains
                 x(j) = temp
                 g(j) = (f1 - f) / h
             end do
+            if (present(fcn_count)) fcn_count = needed
         end if
     end subroutine
 

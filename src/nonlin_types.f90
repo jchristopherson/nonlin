@@ -48,7 +48,9 @@ module nonlin_types
         integer :: iter_count
             !! Specifies the number of iterations performed.
         integer :: fcn_count
-            !! Specifies the number of function evaluations performed.
+            !! Function evaluations, including line-search trials and
+            !! finite-difference evaluations. User callback internals and AD
+            !! derivative work have solver-specific accounting.
         integer :: jacobian_count
             !! Specifies the number of Jacobian evaluations performed.
         integer :: gradient_count
